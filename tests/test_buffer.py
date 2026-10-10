@@ -5,7 +5,7 @@ from .utils import TestCase
 
 class BufferTest(TestCase):
     def test_capacity_negative(self) -> None:
-        with self.assertRaisesMessage(ValueError, "capacity cannot be negative"):
+        with self.assertRaisesMessage(ValueError, "negative count"):
             Buffer(capacity=-1)
 
     def test_capacity_zero(self) -> None:
