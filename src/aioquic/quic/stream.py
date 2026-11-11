@@ -535,6 +535,8 @@ class QuicStream:
     ) -> None:
         self.is_blocked = False
         self.max_stream_data_local = max_stream_data_local
+        # The data the owner has acknowledged, under manual flow control.
+        self.max_stream_data_local_consumed = 0
         self.max_stream_data_local_sent = max_stream_data_local
         self.max_stream_data_local_window = max_stream_data_local
         self.max_stream_data_remote = max_stream_data_remote
