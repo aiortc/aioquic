@@ -144,7 +144,7 @@ class QuicPacketRecovery:
         initial_rtt: float,
         max_datagram_size: int,
         peer_completed_address_validation: bool,
-        send_probe: Callable[[], None],
+        send_probe: Callable[[int], None],
         logger: logging.LoggerAdapter | None = None,
         quic_logger: QuicLoggerTrace | None = None,
     ) -> None:
@@ -402,7 +402,7 @@ class QuicPacketRecovery:
             self._pto_count += 1
             if self.path_mtu_discovery is not None:
                 self.path_mtu_discovery.on_pto(count=self._pto_count, now=now)
-            self.reschedule_data(now=now)
+            self.reschedule_data(now=now, probes=2)
 
     def on_packet_sent(self, *, packet: QuicSentPacket, space: QuicPacketSpace) -> None:
         space.sent_packets[packet.packet_number] = packet
@@ -438,9 +438,12 @@ class QuicPacketRecovery:
                 if old_packet is not None and old_packet.in_flight:
                     self._cc.on_packets_expired(packets=[old_packet])
 
-    def reschedule_data(self, *, now: float, speed_up_handshake: bool = False) -> None:
+    def reschedule_data(
+        self, *, now: float, probes: int = 1, speed_up_handshake: bool = False
+    ) -> None:
         """
-        Schedule some data for retransmission and request a probe.
+        Schedule some data for retransmission and request `probes` probe
+        datagrams.
 
         Outstanding handshake CRYPTO data, in INITIAL and HANDSHAKE packets, is
         retransmitted if there is any. Otherwise, so that a probe carries data
@@ -449,6 +452,10 @@ class QuicPacketRecovery:
         up handshake completion only involves CRYPTO data (RFC 9002 section
         6.2.3). An MTU probe is left alone: it has no data to retransmit, and its
         loss must be an actual one to say something about the path.
+
+        A PTO requests two probes, as RFC 9002 section 6.2.4 allows, so that the
+        loss of a single datagram does not delay the data by another, longer PTO
+        period. Data for the second probe is scheduled once the first is sent.
 
         The packets are declared lost, although RFC 9002 section 6.2 says a PTO
         must not mark packets as lost, because delivery handlers expect a packet
@@ -503,7 +510,7 @@ class QuicPacketRecovery:
                     self.path_mtu_discovery.on_packet_rescheduled(packet=packet)
 
         # Ensure an ACK-eliciting packet is sent.
-        self._send_probe()
+        self._send_probe(probes)
 
     def update_max_datagram_size(self, *, max_datagram_size: int) -> None:
         """

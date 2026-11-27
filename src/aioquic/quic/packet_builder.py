@@ -69,6 +69,8 @@ class QuicPacketBuilder:
         spin_bit: bool = False,
         version: int,
     ):
+        # Whether there is any ACK-eliciting frame other than PING.
+        self.has_data = False
         self.max_flight_bytes: int | None = None
         self.max_total_bytes: int | None = None
         self.quic_logger_frames: list[dict] | None = None
@@ -180,6 +182,8 @@ class QuicPacketBuilder:
         self._packet_payload.push_uint_var(frame_type)
         if frame_type not in NON_ACK_ELICITING_FRAME_TYPES:
             self._packet.is_ack_eliciting = True
+            if frame_type != QuicFrameType.PING:
+                self.has_data = True
         if frame_type not in NON_IN_FLIGHT_FRAME_TYPES:
             self._packet.in_flight = True
         if frame_type == QuicFrameType.CRYPTO:
