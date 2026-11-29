@@ -111,6 +111,10 @@ def generate_certificate(
         [x509.NameAttribute(x509.NameOID.COMMON_NAME, common_name)]
     )
 
+    # Web PKI verifiers require an authority key identifier, even though the
+    # certificate is self-signed.
+    key_identifier = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
+
     # The certificate's start date is truncated to the second, and OpenSSL checks
     # it against a coarse clock which can lag behind by a few milliseconds, so a
     # certificate starting now may not be valid yet. Start it a second earlier.
@@ -123,6 +127,13 @@ def generate_certificate(
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(seconds=1))
         .not_valid_after(now + datetime.timedelta(days=10))
+        .add_extension(key_identifier, critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(
+                key_identifier
+            ),
+            critical=False,
+        )
     )
     if alternative_names:
         builder = builder.add_extension(
@@ -178,6 +189,20 @@ def generate_default_certificates() -> None:
             critical=False,
         )
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
         .sign(ca_key, hashes.SHA256())
     )
 
@@ -298,8 +323,9 @@ def generate_default_certificates() -> None:
 
 
 def generate_ec_certificate(
+    *,
+    alternative_names: list[str],
     common_name: str,
-    alternative_names: list[str] = [],
     curve: type[ec.EllipticCurve] = ec.SECP256R1,
     extensions: list[x509.ExtensionType] = [],
 ) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
@@ -314,7 +340,7 @@ def generate_ec_certificate(
 
 
 def generate_ed25519_certificate(
-    common_name: str, alternative_names: list[str] = []
+    *, alternative_names: list[str], common_name: str
 ) -> tuple[x509.Certificate, ed25519.Ed25519PrivateKey]:
     key = ed25519.Ed25519PrivateKey.generate()
     return generate_certificate(
@@ -326,7 +352,7 @@ def generate_ed25519_certificate(
 
 
 def generate_ed448_certificate(
-    common_name: str, alternative_names: list[str] = []
+    *, alternative_names: list[str], common_name: str
 ) -> tuple[x509.Certificate, ed448.Ed448PrivateKey]:
     key = ed448.Ed448PrivateKey.generate()
     return generate_certificate(
@@ -338,7 +364,7 @@ def generate_ed448_certificate(
 
 
 def generate_rsa_certificate(
-    common_name: str, alternative_names: list[str] = []
+    *, alternative_names: list[str], common_name: str
 ) -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     return generate_certificate(

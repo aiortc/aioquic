@@ -2080,7 +2080,7 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
             server.send_stream_data(3, bytes(20000))
             items = server.datagrams_to_send(now=now)
-            self.assertEqual(datagram_sizes(items), [1200, 1200, 1122, 78])
+            self.assertEqual(datagram_sizes(items), [1200, 1200, 1138, 62])
             self.assertAlmostEqual(server.get_timer(), 10.05)  # handshake timeout
             self.assertSentPackets(server, [1, 3, 1])
             self.assertEvents(server, [events.ProtocolNegotiated])
@@ -2102,19 +2102,19 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             now = self.advance_by_tick(now)
             server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
             items = server.datagrams_to_send(now=now)
-            self.assertEqual(datagram_sizes(items), [1200] * 10 + [1044])
+            self.assertEqual(datagram_sizes(items), [1200] * 10 + [1076])
             self.assertAlmostEqual(server.get_timer(), 0.1625)
             self.assertSentPackets(server, [0, 1, 12])
             self.assertEvents(server, [])
-            self.assertEqual(server._loss.bytes_in_flight, 14322)
-            self.assertEqual(server._loss.congestion_window, 14322)
+            self.assertEqual(server._loss.bytes_in_flight, 14338)
+            self.assertEqual(server._loss.congestion_window, 14338)
 
             # Server's loss timer fires, it declares the HANDSHAKE packet lost
             # and resends its data although the congestion window is full.
             now = self.advance_to_timer(now, server)
             server.handle_timer(now=now)
-            self.assertEqual(server._loss.bytes_in_flight, 13122)
-            self.assertEqual(server._loss.congestion_window, 7161)
+            self.assertEqual(server._loss.bytes_in_flight, 13138)
+            self.assertEqual(server._loss.congestion_window, 7169)
             items = server.datagrams_to_send(now=now)
             self.assertEqual(datagram_sizes(items), [1200])
             self.assertAlmostEqual(server.get_timer(), 0.4125)
