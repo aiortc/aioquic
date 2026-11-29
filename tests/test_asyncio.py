@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import errno
 import random
 import socket
 import weakref
@@ -7,7 +8,7 @@ from array import array
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 from unittest import skipIf
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol, QuicStreamHandler
@@ -65,6 +66,17 @@ def sendto_with_loss(
         real_sendto(self, data, addr)
     else:
         dropped_sockets.add(self)
+
+
+class IPv4OnlySocket(socket.socket):
+    """
+    A socket which refuses IPv6, as on systems without IPv6 support.
+    """
+
+    def __init__(self, family: int = -1, *args: Any, **kwargs: Any) -> None:
+        if family == socket.AF_INET6:
+            raise OSError(errno.EAFNOSUPPORT, "Address family not supported")
+        super().__init__(family, *args, **kwargs)
 
 
 class SessionTicketStore:
@@ -197,12 +209,51 @@ class HighLevelTest(TestCase):
             ),
             host="0.0.0.0",
         ) as server_port:
-            response = await self.run_client(
-                cadata=certificate.public_bytes(serialization.Encoding.PEM),
-                cafile=None,
-                host="127.0.0.1",
-                port=server_port,
-            )
+            # Reaching an IPv4 server must not need IPv6 sockets.
+            with patch("socket.socket", IPv4OnlySocket):
+                response = await self.run_client(
+                    cadata=certificate.public_bytes(serialization.Encoding.PEM),
+                    cafile=None,
+                    host="127.0.0.1",
+                    port=server_port,
+                )
+            self.assertEqual(response, b"gnip")
+
+    @asynctest
+    async def test_connect_and_serve_ipv4_fallback(self) -> None:
+        """
+        Connect over IPv4 when the server's name resolves to IPv6 first, on a
+        system without IPv6.
+        """
+        certificate, private_key = generate_rsa_certificate(
+            alternative_names=["localhost"], common_name="localhost"
+        )
+        async with self.run_server(
+            configuration=QuicConfiguration(
+                certificate=certificate,
+                private_key=private_key,
+                is_client=False,
+            ),
+            host="0.0.0.0",
+        ) as server_port:
+            infos = [
+                *socket.getaddrinfo("::1", server_port, type=socket.SOCK_DGRAM),
+                *socket.getaddrinfo("127.0.0.1", server_port, type=socket.SOCK_DGRAM),
+            ]
+            with (
+                patch.object(
+                    asyncio.get_running_loop(),
+                    "getaddrinfo",
+                    AsyncMock(return_value=infos),
+                ),
+                patch("socket.socket", IPv4OnlySocket),
+            ):
+                response = await self.run_client(
+                    cadata=certificate.public_bytes(serialization.Encoding.PEM),
+                    cafile=None,
+                    host="localhost",
+                    port=server_port,
+                )
             self.assertEqual(response, b"gnip")
 
     @skipIf("ipv6" in SKIP_TESTS, "Skipping IPv6 tests")
@@ -521,6 +572,13 @@ class HighLevelTest(TestCase):
                 wait_connected=False,
             ) as client:
                 await client.ping()
+
+    @asynctest
+    async def test_connect_unsupported_address_family(self) -> None:
+        with patch("socket.socket", IPv4OnlySocket):
+            with self.assertRaises(OSError) as cm:
+                await self.run_client(host="::1", port=self.bogus_port)
+        self.assertEqual(cm.exception.errno, errno.EAFNOSUPPORT)
 
     @asynctest
     async def test_connect_local_port(self) -> None:

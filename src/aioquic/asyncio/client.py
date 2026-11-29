@@ -54,15 +54,11 @@ async def connect(
     * ``local_port`` is the UDP port number that this client wants to bind.
     """
     loop = asyncio.get_running_loop()
-    local_host = "::"
 
-    # lookup remote address
+    # Look up the server's addresses.
     infos = await loop.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
-    addr: NetworkAddress = infos[0][4]
-    if len(addr) == 2:
-        addr = ("::ffff:" + addr[0], addr[1], 0, 0)
 
-    # prepare QUIC connection
+    # Prepare the QUIC connection.
     if configuration is None:
         configuration = QuicConfiguration(is_client=True)
     if configuration.server_name is None:
@@ -73,17 +69,27 @@ async def connect(
         token_handler=token_handler,
     )
 
-    # explicitly enable IPv4/IPv6 dual stack
-    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    # Use the server's address family, as some systems have no IPv6 or do not
+    # let IPv6 sockets reach IPv4 addresses. Skip the families they lack.
+    errors: list[OSError] = []
+    addr: NetworkAddress
+    for family, _, _, _, addr in infos:
+        try:
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            break
+        except OSError as exc:
+            errors.append(exc)
+    else:
+        raise errors[0]
     completed = False
     try:
-        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        sock.bind((local_host, local_port, 0, 0))
+        sock.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", local_port))
         completed = True
     finally:
         if not completed:
             sock.close()
-    # connect
+
+    # Connect to the server.
     transport, protocol = await loop.create_datagram_endpoint(
         lambda: create_protocol(connection, stream_handler=stream_handler),
         sock=sock,
