@@ -8,12 +8,15 @@ After checking out the code using git you can run:
    pip install . -r requirements/examples.txt
 
 The examples need a TLS certificate. For testing purposes, you can generate a
-self-signed certificate for ``localhost`` using:
+self-signed certificate for ``localhost`` with OpenSSL 3.0 or later, or
+LibreSSL, using:
 
 .. code-block:: console
 
    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-     -days 14 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+     -days 14 -subj /CN=localhost \
+     -addext subjectAltName=DNS:localhost \
+     -addext basicConstraints=critical,CA:FALSE \
      -keyout key.pem -out cert.pem
 
 This certificate is only trusted by clients which are explicitly told to trust

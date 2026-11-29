@@ -787,7 +787,7 @@ class ContextTest(TestCase):
 
     def test_server_bad_certificate_verify_algorithm_for_key(self) -> None:
         certificate, private_key = generate_ed25519_certificate(
-            common_name="client.example.com"
+            alternative_names=["client.example.com"], common_name="client.example.com"
         )
 
         self.handshake_with_server_input_corruption(
@@ -1099,7 +1099,7 @@ class ContextTest(TestCase):
 
     def test_server_malformed_certificate(self) -> None:
         certificate, private_key = generate_rsa_certificate(
-            common_name="client.example.com"
+            alternative_names=["client.example.com"], common_name="client.example.com"
         )
         certificate_data = certificate.public_bytes(serialization.Encoding.DER)
 
@@ -1449,7 +1449,7 @@ class ContextTest(TestCase):
         # The server requests a certificate, and the client has one.
         client = self.create_client()
         client.certificate, client.certificate_private_key = generate_rsa_certificate(
-            common_name="client.example.com"
+            alternative_names=["client.example.com"], common_name="client.example.com"
         )
         server = self.create_server()
         server._request_client_certificate = True
@@ -1528,23 +1528,35 @@ class ContextTest(TestCase):
 
     def test_handshake_with_ec_certificate_secp256r1(self) -> None:
         self._test_handshake_with_certificate(
-            *generate_ec_certificate(common_name="example.com", curve=ec.SECP256R1)
+            *generate_ec_certificate(
+                alternative_names=["example.com"],
+                common_name="example.com",
+                curve=ec.SECP256R1,
+            )
         )
 
     def test_handshake_with_ec_certificate_secp384r1(self) -> None:
         self._test_handshake_with_certificate(
-            *generate_ec_certificate(common_name="example.com", curve=ec.SECP384R1)
+            *generate_ec_certificate(
+                alternative_names=["example.com"],
+                common_name="example.com",
+                curve=ec.SECP384R1,
+            )
         )
 
     def test_handshake_with_ed25519_certificate(self) -> None:
         self._test_handshake_with_certificate(
-            *generate_ed25519_certificate(common_name="example.com")
+            *generate_ed25519_certificate(
+                alternative_names=["example.com"], common_name="example.com"
+            )
         )
 
     @skipIf("ed448" in SKIP_TESTS, "Skipping ed448 tests")
     def test_handshake_with_ed448_certificate(self) -> None:
         self._test_handshake_with_certificate(
-            *generate_ed448_certificate(common_name="example.com")
+            *generate_ed448_certificate(
+                alternative_names=["example.com"], common_name="example.com"
+            )
         )
 
     def test_handshake_with_alpn(self) -> None:
@@ -2766,7 +2778,9 @@ class VerifyCertificateTest(TestCase):
             )
 
     def test_verify_certificate_chain_malformed(self) -> None:
-        certificate, _ = generate_ec_certificate(common_name="example.com")
+        certificate, _ = generate_ec_certificate(
+            alternative_names=["example.com"], common_name="example.com"
+        )
 
         # Make the subject's UTF8String invalid, which cryptography accepts
         # but OpenSSL does not.
@@ -2837,7 +2851,9 @@ class VerifyCertificateTest(TestCase):
         )
 
     def test_verify_subject_no_subjaltname(self) -> None:
-        certificate, _ = generate_ec_certificate(common_name="example.com")
+        certificate, _ = generate_ec_certificate(
+            alternative_names=[], common_name="example.com"
+        )
 
         self.assertVerifyFails(
             certificate,
@@ -2874,6 +2890,7 @@ class VerifyCertificateTest(TestCase):
     def test_verify_subject_with_invalid_dns_pattern(self) -> None:
         # The subjectAltName has a dNSName containing a NUL byte.
         certificate, _ = generate_ec_certificate(
+            alternative_names=[],
             common_name="example.com",
             extensions=[
                 x509.UnrecognizedExtension(
@@ -2900,6 +2917,7 @@ class VerifyCertificateTest(TestCase):
         ]:
             with self.subTest(desc):
                 certificate, _ = generate_ec_certificate(
+                    alternative_names=[],
                     common_name="example.com",
                     extensions=[
                         x509.UnrecognizedExtension(

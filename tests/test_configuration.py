@@ -48,8 +48,12 @@ class QuicConfigurationTest(TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.certificate, self.key = generate_ec_certificate(common_name="example.com")
-        self.intermediate, _ = generate_ec_certificate(common_name="Intermediate")
+        self.certificate, self.key = generate_ec_certificate(
+            alternative_names=["example.com"], common_name="example.com"
+        )
+        self.intermediate, _ = generate_ec_certificate(
+            alternative_names=["intermediate.example.com"], common_name="Intermediate"
+        )
 
     def test_load_cert_chain(self) -> None:
         configuration = QuicConfiguration()
@@ -164,7 +168,9 @@ class QuicConfigurationTest(TestCase):
         self.assertLoaded(configuration, self.certificate, self.key)
 
     def test_load_cert_chain_with_key_in_traditional_format(self) -> None:
-        rsa_certificate, rsa_key = generate_rsa_certificate(common_name="example.com")
+        rsa_certificate, rsa_key = generate_rsa_certificate(
+            alternative_names=["example.com"], common_name="example.com"
+        )
         cases: list[
             tuple[
                 x509.Certificate, ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey, bytes
