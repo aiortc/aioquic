@@ -29,8 +29,8 @@ What is ``aioquic``?
 --------------------
 
 ``aioquic`` is a library for the QUIC network protocol in Python. It features
-a minimal TLS 1.3 implementation, a QUIC stack and an HTTP/3 stack, for both
-clients and servers.
+a TLS 1.3 implementation, a QUIC stack and an HTTP/3 stack, for both clients
+and servers.
 
 ``aioquic`` is used by Python opensource projects such as `dnspython`_,
 `hypercorn`_, `mitmproxy`_ and the `Web Platform Tests`_ cross-browser test
@@ -65,7 +65,7 @@ in the `security policy`_, and their fixes are announced in
 Features
 --------
 
-- minimal TLS 1.3 implementation conforming with `RFC 9846`_
+- TLS 1.3 implementation conforming with `RFC 9846`_
    * post-quantum key exchange with X25519MLKEM768
    * session resumption and 0-RTT data
 - QUIC stack conforming with `RFC 9000`_ (QUIC v1) and `RFC 9369`_ (QUIC v2)
