@@ -3237,6 +3237,43 @@ class H3ConnectionTest(TestCase):
                     h3.send_goaway()
                 self.assertIsNone(h3._sent_goaway_id)
 
+    def test_send_goaway_control_stream_stopped(self) -> None:
+        """
+        Once the client stops the server's control stream, which it must not do
+        (RFC 9114 section 6.2.1), the server cannot send GOAWAY, whether or not
+        the H3 layer has handled the STOP_SENDING and closed the connection yet.
+        """
+        for handled, message in [
+            (False, "Cannot send GOAWAY once the control stream was stopped"),
+            (True, "Cannot send once the connection is closing"),
+        ]:
+            with (
+                self.subTest(handled=handled),
+                h3_client_and_server() as (quic_client, quic_server),
+            ):
+                h3_client = H3Connection(quic_client)
+                h3_server = H3Connection(quic_server)
+                h3_transfer(quic_server, h3_client)
+
+                quic_client.stop_stream(
+                    h3_server._local_control_stream_id, ErrorCode.H3_NO_ERROR
+                )
+                if handled:
+                    h3_transfer(quic_client, h3_server)
+                    self.assertEqual(
+                        closed(quic_server),
+                        (
+                            ErrorCode.H3_CLOSED_CRITICAL_STREAM,
+                            "Stopping a critical stream is not allowed",
+                        ),
+                    )
+                else:
+                    transfer(quic_client, quic_server)
+
+                with self.assertRaisesMessage(InvalidConnectionStateError, message):
+                    h3_server.send_goaway()
+                self.assertIsNone(h3_server._sent_goaway_id)
+
     def test_send_goaway_from_client(self) -> None:
         """
         A client's GOAWAY carries a push ID, so a client cannot send one without

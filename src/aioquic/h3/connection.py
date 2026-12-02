@@ -754,6 +754,13 @@ class H3Connection:
 
         self._check_connection_not_closing()
 
+        # The peer must not stop the control stream, which closes the connection
+        # once handled (RFC 9114 section 6.2.1).
+        if not self._quic.can_send_stream_data(self._local_control_stream_id):
+            raise InvalidConnectionStateError(
+                "Cannot send GOAWAY once the control stream was stopped"
+            )
+
         # The first stream after the last request passed to the application.
         if self._last_request_id is None:
             stream_id = 0
@@ -793,8 +800,8 @@ class H3Connection:
         :raises ~aioquic.h3.exceptions.InvalidStreamTypeError:
             If the stream is not a request stream.
         :raises ~aioquic.h3.exceptions.InvalidConnectionStateError:
-            If the connection is closing or closed, a client starts a request
-            after receiving GOAWAY, or the peer stopped the QPACK encoder stream.
+            If the connection is closing or closed, or a client starts a request
+            after receiving GOAWAY.
         :raises ~aioquic.h3.exceptions.InvalidStreamStateError:
             If headers are sent after the trailers or on a stream which is not
             open, or an interim response would end the stream.
