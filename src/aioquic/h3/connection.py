@@ -1154,11 +1154,11 @@ class H3Connection:
         """
         try:
             decoder, headers = self._decoder.feed_header(stream_id, frame_data)
-            self._quic.send_stream_data(self._local_decoder_stream_id, decoder)
         except pylsqpack.FieldSectionTooLarge as exc:
             raise ExcessiveLoad("Field section is too large") from exc
         except pylsqpack.DecompressionFailed as exc:
             raise QpackDecompressionFailed() from exc
+        self._send_qpack_instructions(self._local_decoder_stream_id, decoder)
 
         return headers
 
@@ -1265,7 +1265,7 @@ class H3Connection:
                 max_table_capacity=settings.get(Setting.QPACK_MAX_TABLE_CAPACITY, 0),
                 blocked_streams=settings.get(Setting.QPACK_BLOCKED_STREAMS, 0),
             )
-            self._quic.send_stream_data(self._local_encoder_stream_id, encoder)
+            self._send_qpack_instructions(self._local_encoder_stream_id, encoder)
             self._settings_received = True
         elif frame_type == FrameType.MAX_PUSH_ID:
             max_push_id = parse_id_frame(FrameType.MAX_PUSH_ID, frame_data)
@@ -1935,7 +1935,7 @@ class H3Connection:
         # encoder know (RFC 9204 section 4.4.2).
         if not stream_is_unidirectional(stream_id):
             decoder = self._decoder.cancel_stream(stream_id)
-            self._quic.send_stream_data(self._local_decoder_stream_id, decoder)
+            self._send_qpack_instructions(self._local_decoder_stream_id, decoder)
 
         http_events: list[H3Event] = []
         if stream is not None:
@@ -1969,6 +1969,21 @@ class H3Connection:
         if stream is not None:
             self._store_or_discard_stream(stream)
         return http_events
+
+    def _send_qpack_instructions(self, stream_id: int, data: bytes) -> None:
+        """
+        Send instructions on our QPACK encoder or decoder stream, in response to
+        something the peer sent.
+
+        QUIC may already have handled a STOP_SENDING on the stream, which H3 has
+        not seen yet: this closes the connection (RFC 9204 section 4.2).
+        """
+        try:
+            self._quic.send_stream_data(stream_id, data)
+        except StreamStateError as exc:
+            raise ClosedCriticalStream(
+                "Stopping a critical stream is not allowed"
+            ) from exc
 
     def _store_or_discard_stream(self, stream: H3Stream) -> None:
         """

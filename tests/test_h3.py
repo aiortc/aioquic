@@ -1865,6 +1865,80 @@ class H3ConnectionTest(TestCase):
                 closed(quic_client), (ErrorCode.QPACK_DECODER_STREAM_ERROR, "")
             )
 
+    def test_handle_qpack_decoder_stream_stopped_after_headers(self) -> None:
+        """
+        The connection closes when QUIC has handled a STOP_SENDING on our QPACK
+        decoder stream before H3 handles request headers, which make us write
+        decoder instructions (RFC 9204 section 4.2).
+        """
+        with h3_client_and_server() as (quic_client, quic_server):
+            h3_client = H3Connection(quic_client)
+            h3_server = H3Connection(quic_server)
+            h3_transfer(quic_server, h3_client)
+            h3_transfer(quic_client, h3_server)
+
+            # QUIC receives the client's HEADERS, then its STOP_SENDING, before
+            # H3 handles either.
+            stream_id = quic_client.get_next_available_stream_id()
+            h3_client.send_headers(
+                stream_id=stream_id,
+                headers=[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"localhost"),
+                    (b":path", b"/"),
+                ],
+            )
+            transfer(quic_client, quic_server)
+            quic_client.stop_stream(
+                h3_server._local_decoder_stream_id, ErrorCode.H3_NO_ERROR
+            )
+            self.assertEqual(h3_transfer(quic_client, h3_server), [])
+            self.assertEqual(
+                closed(quic_server),
+                (
+                    ErrorCode.H3_CLOSED_CRITICAL_STREAM,
+                    "Stopping a critical stream is not allowed",
+                ),
+            )
+
+    def test_handle_qpack_decoder_stream_stopped_after_reset(self) -> None:
+        """
+        The connection closes when QUIC has handled a STOP_SENDING on our QPACK
+        decoder stream before H3 handles a request's RESET_STREAM, which makes us
+        write decoder instructions (RFC 9204 section 4.2).
+        """
+        with h3_client_and_server() as (quic_client, quic_server):
+            h3_client = H3Connection(quic_client)
+            h3_server = H3Connection(quic_server)
+            h3_transfer(quic_server, h3_client)
+            stream_id = self._send_request_headers(h3_client, h3_server)
+
+            # QUIC receives the client's RESET_STREAM, then its STOP_SENDING,
+            # before H3 handles either. The request's own STOP_SENDING comes
+            # first and is still reported.
+            h3_client.terminate_request(stream_id)
+            transfer(quic_client, quic_server)
+            quic_client.stop_stream(
+                h3_server._local_decoder_stream_id, ErrorCode.H3_NO_ERROR
+            )
+            self.assertEqual(
+                h3_transfer(quic_client, h3_server),
+                [
+                    StopReceived(
+                        error_code=ErrorCode.H3_REQUEST_CANCELLED,
+                        stream_id=stream_id,
+                    )
+                ],
+            )
+            self.assertEqual(
+                closed(quic_server),
+                (
+                    ErrorCode.H3_CLOSED_CRITICAL_STREAM,
+                    "Stopping a critical stream is not allowed",
+                ),
+            )
+
     def test_handle_qpack_encoder_duplicate(self) -> None:
         """
         We must only receive a single QPACK encoder stream.
@@ -1938,6 +2012,32 @@ class H3ConnectionTest(TestCase):
                 (
                     ErrorCode.H3_CLOSED_CRITICAL_STREAM,
                     "Resetting a critical stream is not allowed",
+                ),
+            )
+
+    def test_handle_qpack_encoder_stream_stopped_after_settings(self) -> None:
+        """
+        The connection closes when QUIC has handled a STOP_SENDING on our QPACK
+        encoder stream before H3 handles the peer's SETTINGS, which make us write
+        encoder instructions (RFC 9204 section 4.2).
+        """
+        with h3_client_and_server() as (quic_client, quic_server):
+            h3_client = H3Connection(quic_client)
+            h3_server = H3Connection(quic_server)
+            h3_transfer(quic_server, h3_client)
+
+            # QUIC receives the client's SETTINGS, then its STOP_SENDING, before
+            # H3 handles either.
+            transfer(quic_client, quic_server)
+            quic_client.stop_stream(
+                h3_server._local_encoder_stream_id, ErrorCode.H3_NO_ERROR
+            )
+            self.assertEqual(h3_transfer(quic_client, h3_server), [])
+            self.assertEqual(
+                closed(quic_server),
+                (
+                    ErrorCode.H3_CLOSED_CRITICAL_STREAM,
+                    "Stopping a critical stream is not allowed",
                 ),
             )
 
