@@ -1,6 +1,52 @@
 Changelog
 =========
 
+1.9.3
+-----
+
+QUIC
+~~~~
+
+* Send the same ClientHello after a Retry, as :rfc:`9000` requires, instead
+  of a new one which servers may reject. The 0-RTT data sent before the Retry
+  is now sent again.
+* Declare the first flight lost after a Version Negotiation packet, so that it
+  no longer takes up part of the congestion window for the rest of the
+  connection, and send its 0-RTT data again.
+* Only resume sessions with tickets from the same QUIC version, as
+  :rfc:`9369` requires. Other tickets lead to a full handshake.
+* Send data on streams opened before the handshake as soon as the peer's
+  limits are known, instead of once the handshake completes. Servers now send
+  it in their first flight, and clients resuming a session send it as 0-RTT
+  data.
+* Only use the remembered transport parameters in a client's 0-RTT packets,
+  as :rfc:`9000` requires, instead of the server's new ones.
+* Retransmit a server's NewSessionTicket like other data in probe packets,
+  instead of ahead of lost responses, which the client could time out waiting
+  for.
+* Lower the CPU cost of parsing ACK frames with many ranges.
+* Log "Payload decryption failed" when a packet cannot be decrypted, instead
+  of an empty message.
+
+HTTP/3
+~~~~~~
+
+* Stop letting :class:`~aioquic.quic.exceptions.StreamStateError` escape once
+  QUIC has handled the peer's STOP_SENDING on the control stream or a QPACK
+  stream. :meth:`~aioquic.h3.connection.H3Connection.handle_event` now closes
+  the connection with ``H3_CLOSED_CRITICAL_STREAM``, and
+  :meth:`~aioquic.h3.connection.H3Connection.send_goaway` raises
+  :class:`~aioquic.h3.exceptions.InvalidConnectionStateError`.
+
+asyncio
+~~~~~~~
+
+* Open the client socket in the server's address family, instead of a
+  dual-stack IPv6 socket, so that :func:`~aioquic.asyncio.connect` works on
+  systems without IPv6 or which do not let IPv6 sockets reach IPv4 addresses,
+  such as OpenBSD. Connections to IPv4 servers now use plain IPv4 addresses
+  instead of IPv4-mapped ones.
+
 1.9.2
 -----
 
