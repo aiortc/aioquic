@@ -617,22 +617,27 @@ class QuicStreamFrame:
 
 
 def pull_ack_frame(buf: Buffer) -> tuple[RangeSet, int]:
-    rangeset = RangeSet()
     end = buf.pull_uint_var()  # largest acknowledged
     delay = buf.pull_uint_var()
     ack_range_count = buf.pull_uint_var()
     ack_count = buf.pull_uint_var()  # first ack range
-    rangeset.add(end - ack_count, end + 1)
+    ranges = [(end - ack_count, end + 1)]
     end -= ack_count
     for _ in range(ack_range_count):
         end -= buf.pull_uint_var() + 2
         ack_count = buf.pull_uint_var()
-        rangeset.add(end - ack_count, end + 1)
+        ranges.append((end - ack_count, end + 1))
         end -= ack_count
 
     # Packet numbers decrease, so checking the smallest one covers them all.
     if end < 0:
         raise ValueError("ACK range contains a negative packet number")
+
+    # The ranges arrive in descending order. Adding them in ascending order
+    # appends each one, instead of inserting it before all the others.
+    rangeset = RangeSet()
+    for start, stop in reversed(ranges):
+        rangeset.add(start, stop)
     return rangeset, delay
 
 
