@@ -71,6 +71,13 @@ class CubicCongestionControl(QuicCongestionControl):
         self.bytes_in_flight -= packet.sent_bytes
         self.last_ack = packet.sent_time
 
+        # don't increase window in congestion recovery
+        if (
+            self._congestion_recovery_start_time > 0.0
+            and packet.sent_time <= self._congestion_recovery_start_time
+        ):
+            return
+
         if self.ssthresh is None or self.congestion_window < self.ssthresh:
             # slow start
             self.congestion_window += packet.sent_bytes

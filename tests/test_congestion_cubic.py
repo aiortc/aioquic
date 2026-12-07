@@ -310,7 +310,7 @@ class CubicCongestionControlTest(TestCase):
         previous_cwnd = cubic.congestion_window
         W_max = cubic._W_max
 
-        cubic.on_packet_acked(now=250, packet=packet)
+        cubic.on_packet_acked(now=250, packet=packet2)
 
         self.assertFalse(cubic._starting_congestion_avoidance)
         self.assertFalse(cubic._first_slow_start)
@@ -386,3 +386,32 @@ class CubicCongestionControlTest(TestCase):
         )
 
         self.assertAlmostEqual(cubic.congestion_window, expected)
+
+    def test_no_cwnd_growth_in_recovery(self) -> None:
+        cubic = CubicCongestionControl(1200)
+        packets = [
+            ack_eliciting_packet(packet_number=i, sent_time=0.1) for i in range(10)
+        ]
+        for packet in packets:
+            cubic.on_packet_sent(packet=packet)
+
+        # Enter congestion recovery at t=0.2.
+        cubic.on_packets_lost(now=0.2, packets=[packets[0]])
+        cwnd_in_recovery = cubic.congestion_window
+        self.assertEqual(cubic._congestion_recovery_start_time, 0.2)
+        self.assertTrue(cubic._starting_congestion_avoidance)
+
+        # ACKs for packets sent before/at recovery start must not grow cwnd
+        # or prematurely start the congestion avoidance epoch.
+        for packet in packets[1:5]:
+            cubic.on_packet_acked(now=0.25, packet=packet)
+        self.assertEqual(cubic.congestion_window, cwnd_in_recovery)
+        self.assertTrue(cubic._starting_congestion_avoidance)
+        self.assertEqual(cubic._t_epoch, 0.0)
+
+        # A packet sent after recovery start exits recovery and starts the epoch.
+        post_recovery = ack_eliciting_packet(packet_number=100, sent_time=0.3)
+        cubic.on_packet_sent(packet=post_recovery)
+        cubic.on_packet_acked(now=0.35, packet=post_recovery)
+        self.assertFalse(cubic._starting_congestion_avoidance)
+        self.assertEqual(cubic._t_epoch, 0.35)
