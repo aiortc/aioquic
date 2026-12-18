@@ -1,4 +1,4 @@
-from aioquic.buffer import Buffer, BufferReadError
+from aioquic.buffer import Buffer, BufferReadError, BufferWriter
 from aioquic.quic import packet
 from aioquic.quic.packet import (
     QuicPacketType,
@@ -510,9 +510,9 @@ class FrameTest(TestCase):
         self.assertEqual(delay, 2)
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        packet.push_ack_frame(buf, rangeset, delay, buf.capacity)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        packet.push_ack_frame(writer, rangeset, delay, len(data))
+        self.assertEqual(writer, data)
 
     def test_ack_frame_truncated(self) -> None:
         small = RangeSet([range(0, 1), range(2, 3), range(4, 5)])
@@ -532,11 +532,11 @@ class FrameTest(TestCase):
             (large, 9, 1, b"\x43\xe8\x02\x00\x00"),
         ]:
             with self.subTest(rangeset=rangeset, capacity=capacity):
-                buf = Buffer(capacity=capacity)
+                writer = BufferWriter()
                 self.assertEqual(
-                    packet.push_ack_frame(buf, rangeset, 2, capacity), ranges
+                    packet.push_ack_frame(writer, rangeset, 2, capacity), ranges
                 )
-                self.assertEqual(buf.data, data)
+                self.assertEqual(writer, data)
 
                 # The newest ranges are pushed.
                 buf = Buffer(data=data)
@@ -570,9 +570,9 @@ class FrameTest(TestCase):
         self.assertEqual(delay, 2)
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        packet.push_ack_frame(buf, rangeset, delay, buf.capacity)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        packet.push_ack_frame(writer, rangeset, delay, len(data))
+        self.assertEqual(writer, data)
 
     def test_ack_frame_with_one_range_2(self) -> None:
         data = b"\x05\x02\x01\x00\x00\x03"
@@ -584,9 +584,9 @@ class FrameTest(TestCase):
         self.assertEqual(delay, 2)
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        packet.push_ack_frame(buf, rangeset, delay, buf.capacity)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        packet.push_ack_frame(writer, rangeset, delay, len(data))
+        self.assertEqual(writer, data)
 
     def test_ack_frame_with_one_range_3(self) -> None:
         data = b"\x05\x02\x01\x00\x01\x02"
@@ -598,9 +598,9 @@ class FrameTest(TestCase):
         self.assertEqual(delay, 2)
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        packet.push_ack_frame(buf, rangeset, delay, buf.capacity)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        packet.push_ack_frame(writer, rangeset, delay, len(data))
+        self.assertEqual(writer, data)
 
     def test_ack_frame_with_two_ranges(self) -> None:
         data = b"\x04\x02\x02\x00\x00\x00\x00\x00"
@@ -612,6 +612,6 @@ class FrameTest(TestCase):
         self.assertEqual(delay, 2)
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        packet.push_ack_frame(buf, rangeset, delay, buf.capacity)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        packet.push_ack_frame(writer, rangeset, delay, len(data))
+        self.assertEqual(writer, data)
