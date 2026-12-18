@@ -122,7 +122,12 @@ class CubicCongestionControlTest(TestCase):
             # simulate the reception of cwnd packets (a full window of acks)
             for _ in range(int(cwnd)):
                 packet = QuicSentPacket(
-                    None, True, True, True, 0, QuicPacketType.ONE_RTT
+                    epoch=None,
+                    in_flight=True,
+                    is_ack_eliciting=True,
+                    is_crypto_packet=True,
+                    packet_number=0,
+                    packet_type=QuicPacketType.ONE_RTT,
                 )
                 packet.sent_bytes = 0  # won't affect results
                 packet.sent_time = 1.0  # Any time after 0.0 is outside recovery.

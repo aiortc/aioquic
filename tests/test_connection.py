@@ -499,6 +499,30 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
                 role = "client" if connection._is_client else "server"
                 self.assertGreaterEqual(timer, when, f"The {role}'s timer is overdue.")
 
+    def discover_path_mtu(
+        self, sender: QuicConnection, receiver: QuicConnection, now: float
+    ) -> float:
+        """
+        Let `sender` discover the path MTU with a single probe and return the time
+        at which it receives the acknowledgment.
+        """
+        sender_addr, receiver_addr = CLIENT_ADDR, SERVER_ADDR
+        if not sender._is_client:
+            sender_addr, receiver_addr = SERVER_ADDR, CLIENT_ADDR
+
+        sender.enable_path_mtu_discovery()
+        items = sender.datagrams_to_send(now=now)
+        self.assertEqual(
+            [(len(data), addr) for data, addr in items], [(1452, receiver_addr)]
+        )
+        now = self.advance_by_tick(now)
+        receiver.receive_datagram(items[0][0], sender_addr, now=now)
+        items = receiver.datagrams_to_send(now=now)
+        now = self.advance_by_tick(now)
+        sender.receive_datagram(items[0][0], receiver_addr, now=now)
+        self.assertEqual(sender.datagrams_to_send(now=now), [])
+        return now
+
     def handshake(
         self, client: QuicConnection, server: QuicConnection, now: float
     ) -> float:
@@ -3723,6 +3747,436 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             assert isinstance(event, events.ConnectionTerminated)
             self.assertEqual(event.error_code, QuicErrorCode.NO_VIABLE_PATH)
             self.assertEqual(event.reason_phrase, "No validated network path")
+
+    def test_path_mtu_discovery(self) -> None:
+        """
+        Check the client probes for a larger datagram size, and uses it once the
+        probe is acknowledged (RFC 8899 section 5.2).
+        """
+        with client_and_server(
+            client_options={"max_datagram_frame_size": 65536},
+            handshake=False,
+            server_options={"max_datagram_frame_size": 65536},
+        ) as (client, server):
+            self.watch_timers(client, server)
+            client.enable_path_mtu_discovery()
+
+            # Nothing is probed until the handshake is confirmed.
+            client.connect(SERVER_ADDR, now=0.0)
+            now = 0.0
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200])
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                client.receive_datagram(data, SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(max(datagram_sizes(items)), 1200)
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                server.receive_datagram(data, CLIENT_ADDR, now=now)
+
+            # Server confirms the handshake.
+            items = server.datagrams_to_send(now=now)
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                client.receive_datagram(data, SERVER_ADDR, now=now)
+
+            # Client sends a probe, then an ACK. It keeps its datagram size.
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items)[0], 1452)
+            self.assertEqual(client._max_datagram_size, 1200)
+            self.assertEqual(client.get_datagram_frame_capacity(), 1158)
+
+            # Server receives the probe, sends ACK.
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                server.receive_datagram(data, CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+
+            # Client receives ACK, uses the larger size. The search is over.
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                client.receive_datagram(data, SERVER_ADDR, now=now)
+            self.assertEqual(client.get_datagram_frame_capacity(), 1410)
+            client.send_stream_data(0, bytes(3000))
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1452, 1452, 193])
+
+            # The change was logged.
+            log = client.configuration.quic_logger.to_dict()
+            self.assertEqual(
+                [
+                    event["data"]
+                    for event in log["traces"][0]["events"]
+                    if event["name"] == "quic:mtu_updated"
+                ],
+                [{"new": 1452, "old": 1200}],
+            )
+
+    def test_path_mtu_discovery_black_hole(self) -> None:
+        """
+        Check the client returns to the smallest datagram size when the path stops
+        carrying larger datagrams (RFC 8899 section 4.3).
+        """
+        with client_and_server(
+            client_options={"max_datagram_frame_size": 65536},
+            handshake=False,
+            server_options={"max_datagram_frame_size": 65536},
+        ) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            now = self.discover_path_mtu(client, server, now=now)
+            self.assertEqual(client._max_datagram_size, 1452)
+
+            # Client sends large datagrams, which are all lost. The congestion
+            # window holds back the last four ones.
+            for i in range(13):
+                client.send_datagram_frame(bytes(1400))
+            client.send_datagram_frame(b"small")
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1430] * 10)
+            self.assertEqual(len(client._datagrams_pending), 4)
+            self.assertAlmostEqual(client.get_timer(), 0.6875)
+
+            # Client's PTO fires, its probe is lost.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1431])
+            self.assertEqual(client._max_datagram_size, 1452)
+            self.assertAlmostEqual(client.get_timer(), 1.1625)
+
+            # Client's PTO fires again, its probe is lost.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1431])
+            self.assertEqual(client._max_datagram_size, 1452)
+            self.assertAlmostEqual(client.get_timer(), 2.1125)
+
+            # Client's PTO fires a third time, it returns to the smallest size. It
+            # drops the datagram which no longer fits and sends the last one.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            self.assertEqual(client._max_datagram_size, 1200)
+            self.assertEqual(client.get_datagram_frame_capacity(), 1158)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [35])
+
+            # Server receives the datagram, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+
+            # Client receives ACK. It does not probe again yet.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            self.assertEqual(client.datagrams_to_send(now=now), [])
+            self.assertSentPackets(client, [0, 0, 0])
+
+    def test_path_mtu_discovery_black_hole_single_datagrams(self) -> None:
+        """
+        Check the client also returns to the smallest datagram size when it only
+        sends one large datagram at a time. Each PTO schedules the lost datagram's
+        packet for retransmission, and the acknowledgment of the PING which follows
+        resets the PTO count.
+        """
+        with client_and_server(
+            client_options={"max_datagram_frame_size": 65536},
+            handshake=False,
+            server_options={"max_datagram_frame_size": 65536},
+        ) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            now = self.discover_path_mtu(client, server, now=now)
+
+            for expected_size in (1452, 1452, 1200):
+                self.assertEqual(client._max_datagram_size, 1452)
+
+                # Client sends a large datagram, which is lost.
+                client.send_datagram_frame(bytes(1400))
+                items = client.datagrams_to_send(now=now)
+                self.assertEqual(datagram_sizes(items), [1430])
+
+                # Client's PTO fires, it sends a PING.
+                now = self.advance_to_timer(now, client)
+                client.handle_timer(now=now)
+                items = client.datagrams_to_send(now=now)
+                self.assertEqual(datagram_sizes(items), [29])
+
+                # Server receives PING, sends ACK.
+                now = self.advance_by_tick(now)
+                server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+                items = server.datagrams_to_send(now=now)
+
+                # Client receives ACK.
+                now = self.advance_by_tick(now)
+                client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+                self.assertEqual(client.datagrams_to_send(now=now), [])
+                self.assertEqual(client._max_datagram_size, expected_size)
+
+    def test_path_mtu_discovery_congestion_limited(self) -> None:
+        """
+        Check the client only sends a probe when the congestion window has room for
+        it (RFC 9000 section 14.4).
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            client.enable_path_mtu_discovery()
+
+            # The congestion window has room for a full datagram, but not a probe.
+            client._loss._cc.congestion_window = 1451
+            self.assertEqual(client.datagrams_to_send(now=now), [])
+
+            client._loss._cc.congestion_window = 1452
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1452])
+
+    def test_path_mtu_discovery_congestion_limited_transfer(self) -> None:
+        """
+        Check stream data does not use the room which a probe is waiting for, as
+        the probe would otherwise wait until the end of the transfer.
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+
+            # Client fills its congestion window with stream data.
+            client._loss._cc.congestion_window = 2400
+            client.send_stream_data(0, bytes(10000))
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200, 1200])
+            client.enable_path_mtu_discovery()
+
+            # Server receives the first datagram, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            server.send_ping(0)
+            acks = server.datagrams_to_send(now=now)
+
+            # Client receives ACK. There is room for stream data, but not for the
+            # probe, so it only sends an ACK.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(acks[0][0], SERVER_ADDR, now=now)
+            client._loss._cc.congestion_window = 2400
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            self.assertEqual(client._loss.bytes_in_flight, 1200)
+            self.assertEqual(datagram_sizes(client.datagrams_to_send(now=now)), [32])
+
+            # Server receives the second datagram, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[1][0], CLIENT_ADDR, now=now)
+            server.send_ping(1)
+            acks = server.datagrams_to_send(now=now)
+
+            # Client receives ACK, sends the probe then more stream data.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(acks[0][0], SERVER_ADDR, now=now)
+            client._loss._cc.congestion_window = 2400
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1452, 948])
+
+    def test_path_mtu_discovery_enabled_twice(self) -> None:
+        """
+        Check enabling discovery again keeps the size which was found.
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            now = self.discover_path_mtu(client, server, now=now)
+
+            client.enable_path_mtu_discovery()
+            self.assertEqual(client._max_datagram_size, 1452)
+
+    def test_path_mtu_discovery_max_datagram_size(self) -> None:
+        """
+        Check the client only uses the maximum datagram size it was configured with
+        once a probe of that size is acknowledged.
+        """
+        with client_and_server(
+            client_options={"max_datagram_size": 3000}, handshake=False
+        ) as (client, server):
+            self.watch_timers(client, server)
+            self.assertEqual(client._max_datagram_size, 3000)
+            self.assertEqual(client._loss.congestion_window, 30000)
+            client.enable_path_mtu_discovery()
+
+            # Client starts with the smallest size, which also sets its initial
+            # congestion window (RFC 9002 section 7.2).
+            self.assertEqual(client._loss.congestion_window, 12000)
+            client.connect(SERVER_ADDR, now=0.0)
+            items = client.datagrams_to_send(now=0.0)
+            self.assertEqual(datagram_sizes(items), [1200])
+            now = self.advance_by_tick(0.0)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                client.receive_datagram(data, SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(max(datagram_sizes(items)), 1200)
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                server.receive_datagram(data, CLIENT_ADDR, now=now)
+
+            # Server confirms the handshake.
+            items = server.datagrams_to_send(now=now)
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                client.receive_datagram(data, SERVER_ADDR, now=now)
+
+            # Client sends a probe of the maximum size.
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items)[0], 3000)
+            self.assertEqual(client._max_datagram_size, 1200)
+
+            # Server receives the probe, sends ACK.
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                server.receive_datagram(data, CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+
+            # Client receives ACK, uses the maximum size.
+            now = self.advance_by_tick(now)
+            for data, _ in items:
+                client.receive_datagram(data, SERVER_ADDR, now=now)
+            self.assertEqual(client._max_datagram_size, 3000)
+
+    def test_path_mtu_discovery_max_udp_payload_size(self) -> None:
+        """
+        Check the client does not probe sizes above the peer's limit (RFC 9000
+        section 18.2).
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            client._apply_transport_parameters(
+                QuicTransportParameters(max_udp_payload_size=1300)
+            )
+
+            client.enable_path_mtu_discovery()
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1300])
+
+    def test_path_mtu_discovery_migrate(self) -> None:
+        """
+        Check the server returns to the smallest datagram size when the client
+        migrates, and only probes the new path once it is validated, as each path
+        has its own MTU (RFC 9000 section 14.2).
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            now = self.discover_path_mtu(server, client, now=now)
+            self.assertEqual(server._max_datagram_size, 1452)
+
+            # Client changes address and sends some data.
+            client.send_stream_data(0, bytes(500))
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [531])
+
+            # Server receives the data, sends a PATH_CHALLENGE.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], NEW_CLIENT_ADDR, now=now)
+            self.assertEqual(server._max_datagram_size, 1200)
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200])
+
+            # Client receives PATH_CHALLENGE, sends PATH_RESPONSE.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200])
+
+            # Server receives PATH_RESPONSE, sends a probe, then an ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], NEW_CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(
+                [(len(data), addr) for data, addr in items],
+                [(1452, NEW_CLIENT_ADDR), (32, NEW_CLIENT_ADDR)],
+            )
+
+    def test_path_mtu_discovery_probe_lost(self) -> None:
+        """
+        Check the loss of a probe is neither a congestion event nor a reason to
+        retransmit anything, and that a smaller size is tried after three losses
+        (RFC 9000 section 14.4, RFC 8899 section 5.1.2).
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            congestion_window = client._loss.congestion_window
+
+            # Client sends a probe, which is lost.
+            client.enable_path_mtu_discovery()
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1452])
+            self.assertAlmostEqual(client.get_timer(), 0.625)
+            self.assertEqual(client._loss.bytes_in_flight, 1452)
+
+            # Client's PTO fires, it sends a PING.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [29])
+            self.assertAlmostEqual(client.get_timer(), 1.175)
+
+            # Server receives PING, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+
+            # Client receives ACK, which reveals the loss. It sends the second
+            # probe, which is lost.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            self.assertEqual(client._loss.bytes_in_flight, 0)
+            self.assertGreaterEqual(client._loss.congestion_window, congestion_window)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1452])
+            self.assertAlmostEqual(client.get_timer(), 0.9625)
+
+            # Client's PTO fires, it sends a PING.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [29])
+
+            # Server receives PING, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+
+            # Client receives ACK, sends the third probe, which is lost.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1452])
+
+            # Client's PTO fires, it sends a PING.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [29])
+
+            # Server receives PING, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+
+            # Client receives ACK, probes a smaller size.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1400])
+            self.assertEqual(client._max_datagram_size, 1200)
+            self.assertGreaterEqual(client._loss.congestion_window, congestion_window)
 
     def test_probe_from_spoofed_address(self) -> None:
         """

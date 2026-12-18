@@ -29,21 +29,21 @@ class QuicDeliveryState(Enum):
     LOST = 1
 
 
-@dataclass
+@dataclass(kw_only=True)
 class QuicSentPacket:
+    delivery_handlers: list[tuple[QuicDeliveryHandler, Any]] = field(
+        default_factory=list
+    )
     epoch: Epoch
     in_flight: bool
     is_ack_eliciting: bool
     is_crypto_packet: bool
+    is_mtu_probe: bool = False
     packet_number: int
     packet_type: QuicPacketType
-    sent_time: float | None = None
-    sent_bytes: int = 0
-
-    delivery_handlers: list[tuple[QuicDeliveryHandler, Any]] = field(
-        default_factory=list
-    )
     quic_logger_frames: list[dict] = field(default_factory=list)
+    sent_bytes: int = 0
+    sent_time: float | None = None
 
 
 class QuicPacketBuilderStop(Exception):
@@ -59,14 +59,15 @@ class QuicPacketBuilder:
         self,
         *,
         host_cid: bytes,
-        peer_cid: bytes,
-        version: int,
         is_client: bool,
+        is_mtu_probe: bool = False,
         max_datagram_size: int,
         packet_number: int = 0,
+        peer_cid: bytes,
         peer_token: bytes = b"",
         quic_logger: QuicLoggerTrace | None = None,
         spin_bit: bool = False,
+        version: int,
     ):
         self.max_flight_bytes: int | None = None
         self.max_total_bytes: int | None = None
@@ -74,6 +75,7 @@ class QuicPacketBuilder:
 
         self._host_cid = host_cid
         self._is_client = is_client
+        self._is_mtu_probe = is_mtu_probe
         self._peer_cid = peer_cid
         self._peer_token = peer_token
         self._quic_logger = quic_logger
@@ -238,7 +240,7 @@ class QuicPacketBuilder:
                     self._flight_capacity = remaining_flight_bytes
             self._datagram_flight_bytes = 0
             self._datagram_init = False
-            self._datagram_needs_padding = False
+            self._datagram_needs_padding = self._is_mtu_probe
 
         # calculate header size
         if packet_type != QuicPacketType.ONE_RTT:
@@ -268,6 +270,7 @@ class QuicPacketBuilder:
             in_flight=False,
             is_ack_eliciting=False,
             is_crypto_packet=False,
+            is_mtu_probe=self._is_mtu_probe,
             packet_number=self._packet_number,
             packet_type=packet_type,
         )

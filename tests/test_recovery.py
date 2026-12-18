@@ -4,6 +4,7 @@ from aioquic import tls
 from aioquic.quic.congestion.base import K_MINIMUM_WINDOW
 from aioquic.quic.packet import QuicPacketType
 from aioquic.quic.packet_builder import QuicDeliveryState, QuicSentPacket
+from aioquic.quic.path_mtu import QuicPathMtuDiscovery
 from aioquic.quic.rangeset import RangeSet
 from aioquic.quic.recovery import (
     MAX_ACK_RANGES,
@@ -14,6 +15,27 @@ from aioquic.quic.recovery import (
 )
 
 from .utils import TestCase, ack_eliciting_packet
+
+
+def send_mtu_probe(
+    recovery: QuicPacketRecovery,
+    space: QuicPacketSpace,
+    *,
+    packet_number: int,
+    sent_time: float,
+) -> None:
+    """
+    Send an MTU probe, which requires path MTU discovery to be active.
+    """
+    recovery.on_packet_sent(
+        packet=ack_eliciting_packet(
+            is_mtu_probe=True,
+            packet_number=packet_number,
+            sent_bytes=1452,
+            sent_time=sent_time,
+        ),
+        space=space,
+    )
 
 
 def send_one_rtt_packets(
@@ -202,6 +224,11 @@ class QuicPacketRecoveryTest(TestCase):
             self.HANDSHAKE_SPACE,
             self.ONE_RTT_SPACE,
         ]
+
+    def start_path_mtu_discovery(self) -> None:
+        self.recovery.path_mtu_discovery = QuicPathMtuDiscovery(
+            max_size=1452, now=0.0, size_handler=lambda size: None
+        )
 
     def test_discard_space(self) -> None:
         self.recovery.discard_space(self.INITIAL_SPACE)
@@ -446,6 +473,19 @@ class QuicPacketRecoveryTest(TestCase):
         self.assertEqual(self.ONE_RTT_SPACE.ack_eliciting_in_flight, 0)
         self.assertEqual(self.ONE_RTT_SPACE.sent_packets, {})
 
+    def test_on_loss_detection_timeout_keeps_mtu_probe(self) -> None:
+        self.recovery.handshake_confirmed = True
+        self.start_path_mtu_discovery()
+        send_mtu_probe(
+            self.recovery, self.ONE_RTT_SPACE, packet_number=0, sent_time=1.0
+        )
+        deliveries = send_watched_packets(self.recovery, self.ONE_RTT_SPACE, {1: 1.1})
+
+        # The probe is older, but only the other packet has data to retransmit.
+        self.recovery.on_loss_detection_timeout(now=2.0)
+        self.assertEqual(deliveries, [(QuicDeliveryState.LOST, 1)])
+        self.assertEqual(list(self.ONE_RTT_SPACE.sent_packets), [0])
+
     def test_on_loss_detection_timeout_retransmits_oldest_packet(self) -> None:
         self.recovery.handshake_confirmed = True
         deliveries = send_watched_packets(
@@ -590,6 +630,28 @@ class QuicPacketRecoveryTest(TestCase):
         self.assertEqual(self.recovery.bytes_in_flight, 0)
         self.assertTrue(self.recovery._rtt_initialized)
 
+    def test_on_packets_lost_mtu_probe(self) -> None:
+        take_rtt_sample(self.recovery, self.INITIAL_SPACE)
+        congestion_window = self.recovery.congestion_window
+        self.start_path_mtu_discovery()
+
+        # The probe is lost, which does not reduce the congestion window.
+        send_mtu_probe(
+            self.recovery, self.ONE_RTT_SPACE, packet_number=1, sent_time=1.0
+        )
+        send_one_rtt_packets(self.recovery, self.ONE_RTT_SPACE, {2: 2.0})
+        self.assertEqual(self.recovery.bytes_in_flight, 1452 + 1280)
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(2, 3)]),
+            ack_delay=0.0,
+            now=2.1,
+            space=self.ONE_RTT_SPACE,
+        )
+        self.assertEqual(self.recovery.bytes_in_flight, 0)
+        self.assertEqual(self.recovery.congestion_window, congestion_window + 1280)
+        self.assertEqual(self.ONE_RTT_SPACE.ack_eliciting_in_flight, 0)
+        self.assertEqual(self.ONE_RTT_SPACE.sent_packets, {})
+
     def test_on_packets_lost_persistent_congestion(self) -> None:
         take_rtt_sample(self.recovery, self.INITIAL_SPACE)
 
@@ -628,6 +690,24 @@ class QuicPacketRecoveryTest(TestCase):
         )
         self.recovery.on_ack_received(
             ack_rangeset=RangeSet([range(2, 3)]),
+            ack_delay=0.0,
+            now=2.2,
+            space=self.ONE_RTT_SPACE,
+        )
+        self.assertEqual(self.recovery.congestion_window, 7040)
+
+    def test_on_packets_lost_persistent_congestion_mtu_probe(self) -> None:
+        take_rtt_sample(self.recovery, self.INITIAL_SPACE)
+        self.start_path_mtu_discovery()
+
+        # An MTU probe and packet 2 are lost. They are far enough apart, but the
+        # probe may have been lost because of its size.
+        send_mtu_probe(
+            self.recovery, self.ONE_RTT_SPACE, packet_number=1, sent_time=1.0
+        )
+        send_one_rtt_packets(self.recovery, self.ONE_RTT_SPACE, {2: 2.0, 3: 2.1})
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(3, 4)]),
             ack_delay=0.0,
             now=2.2,
             space=self.ONE_RTT_SPACE,
