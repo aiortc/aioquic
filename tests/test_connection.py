@@ -31,6 +31,7 @@ from aioquic.quic.connection import (
     get_transport_parameters,
     stream_is_client_initiated,
     stream_is_unidirectional,
+    truncate_reason_phrase,
 )
 from aioquic.quic.crypto import CryptoPair
 from aioquic.quic.exceptions import (
@@ -4319,6 +4320,84 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 server._close_event,
                 events.ConnectionTerminated(
                     error_code=UINT_VAR_MAX, frame_type=UINT_VAR_MAX, reason_phrase=""
+                ),
+            )
+
+    def test_close_reason_phrase_too_long(self) -> None:
+        """
+        A CONNECTION_CLOSE frame cannot be split between packets, so a reason
+        phrase which does not fit is shortened (RFC 9000 section 19.19).
+        """
+        for frame_type, reason_phrase, expected in [
+            # The longest reason phrase is sent as is, a longer one is shortened.
+            (None, "x" * 1156, "x" * 1156),
+            (None, "x" * 1157, "x" * 1153 + "…"),
+            (QuicFrameType.ACK, "x" * 1148, "x" * 1148),
+            (QuicFrameType.ACK, "x" * 1149, "x" * 1145 + "…"),
+            # The limit is in bytes, not in characters.
+            (None, "€" * 386, "€" * 384 + "…"),
+            (QuicFrameType.ACK, "€" * 383, "€" * 381 + "…"),
+        ]:
+            with (
+                self.subTest(frame_type=frame_type, reason_phrase=reason_phrase),
+                client_and_server() as (client, server),
+            ):
+                server.close(
+                    error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                    frame_type=frame_type,
+                    reason_phrase=reason_phrase,
+                )
+                self.assertEqual(roundtrip(server, client), (1, 0))
+                self.assertEqual(server._state, QuicConnectionState.CLOSING)
+                self.assertEqual(
+                    client._close_event,
+                    events.ConnectionTerminated(
+                        error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                        frame_type=frame_type,
+                        reason_phrase=expected,
+                    ),
+                )
+
+                # The server logs the reason phrase it sent.
+                assert server.configuration.quic_logger is not None
+                log = server.configuration.quic_logger.to_dict()
+                self.assertEqual(
+                    [
+                        frame["reason"]
+                        for event in log["traces"][0]["events"]
+                        if event["name"] == "quic:packet_sent"
+                        for frame in event["data"]["frames"]
+                        if frame["frame_type"] == "connection_close"
+                    ],
+                    [expected],
+                )
+
+    def test_close_reason_phrase_too_long_during_handshake(self) -> None:
+        """
+        Until the handshake is confirmed, the close is sent in several packets
+        (RFC 9000 section 10.2.3), each with as much of the reason phrase as fits.
+        """
+        with client_and_server(handshake=False) as (client, server):
+            client.connect(SERVER_ADDR, now=time.time())
+            self.assertEqual(transfer(client, server), 1)
+
+            server.close(
+                error_code=QuicErrorCode.INTERNAL_ERROR,
+                frame_type=QuicFrameType.PADDING,
+                reason_phrase="x" * 2000,
+            )
+            datagrams = server.datagrams_to_send(now=time.time())
+            self.assertEqual(datagram_sizes(datagrams), [1180, 1180, 1180])
+            self.assertEqual(server._state, QuicConnectionState.CLOSING)
+
+            # The client can read the INITIAL packet.
+            client.receive_datagram(datagrams[0][0], SERVER_ADDR, now=time.time())
+            self.assertEqual(
+                client._close_event,
+                events.ConnectionTerminated(
+                    error_code=QuicErrorCode.INTERNAL_ERROR,
+                    frame_type=QuicFrameType.PADDING,
+                    reason_phrase="x" * 1128 + "…",
                 ),
             )
 
@@ -10688,6 +10767,31 @@ class QuicNetworkPathTest(TestCase):
         path.bytes_sent += 3
         self.assertTrue(path.can_send(0))
         self.assertFalse(path.can_send(1))
+
+
+class ReasonPhraseTest(TestCase):
+    def test_truncate_reason_phrase(self) -> None:
+        for reason_phrase, max_size, expected in [
+            ("", 0, ""),
+            ("goodbye", 7, "goodbye"),
+            ("goodbye", 6, "goo…"),
+            ("goodbye", 3, "…"),
+            # There is no room for the ellipsis.
+            ("goodbye", 2, ""),
+            ("goodbye", 0, ""),
+            # The frame itself does not fit.
+            ("", -1, ""),
+            ("goodbye", -1, ""),
+            # Characters of 3 bytes are not split.
+            ("€€€", 9, "€€€"),
+            ("€€€", 8, "€…"),
+            ("€€€", 6, "€…"),
+            ("€€€", 5, "…"),
+        ]:
+            with self.subTest(reason_phrase=reason_phrase, max_size=max_size):
+                self.assertEqual(
+                    truncate_reason_phrase(reason_phrase, max_size=max_size), expected
+                )
 
 
 class StreamIdTest(TestCase):

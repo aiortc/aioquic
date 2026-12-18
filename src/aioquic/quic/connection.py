@@ -188,6 +188,26 @@ def stream_is_unidirectional(stream_id: int) -> bool:
     return bool(stream_id & 2)
 
 
+def truncate_reason_phrase(reason_phrase: str, max_size: int) -> str:
+    """
+    Return the reason phrase, shortened if its UTF-8 encoding is larger than
+    `max_size` bytes.
+
+    A shortened reason phrase ends with an ellipsis, or is empty if there is no
+    room for one.
+    """
+    data = reason_phrase.encode("utf8")
+    if len(data) <= max_size:
+        return reason_phrase
+
+    ellipsis = "…"
+    text_size = max_size - len(ellipsis.encode("utf8"))
+    if text_size < 0:
+        return ""
+    # Leave out the last character if it was split.
+    return data[:text_size].decode("utf8", errors="ignore") + ellipsis
+
+
 def validate_error_code(error_code: int) -> None:
     """
     Raises `OutOfRangeError` if the error code is not between 0 and 2^62 - 1
@@ -4568,21 +4588,28 @@ class QuicConnection:
             frame_type = QuicFrameType.PADDING
             reason_phrase = ""
 
+        if frame_type is None:
+            capacity = APPLICATION_CLOSE_FRAME_CAPACITY
+        else:
+            capacity = TRANSPORT_CLOSE_FRAME_CAPACITY
+
+        # The frame cannot be split between packets (RFC 9000 section 19.19).
+        reason_phrase = truncate_reason_phrase(
+            reason_phrase, max_size=builder.remaining_buffer_space - capacity
+        )
         reason_bytes = reason_phrase.encode("utf8")
         reason_length = len(reason_bytes)
 
         if frame_type is None:
             buf = builder.start_frame(
-                QuicFrameType.APPLICATION_CLOSE,
-                capacity=APPLICATION_CLOSE_FRAME_CAPACITY + reason_length,
+                QuicFrameType.APPLICATION_CLOSE, capacity=capacity + reason_length
             )
             buf.push_uint_var(error_code)
             buf.push_uint_var(reason_length)
             buf.push_bytes(reason_bytes)
         else:
             buf = builder.start_frame(
-                QuicFrameType.TRANSPORT_CLOSE,
-                capacity=TRANSPORT_CLOSE_FRAME_CAPACITY + reason_length,
+                QuicFrameType.TRANSPORT_CLOSE, capacity=capacity + reason_length
             )
             buf.push_uint_var(error_code)
             buf.push_uint_var(frame_type)
