@@ -5307,6 +5307,49 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 1500,
             )
 
+    def test_connect_with_0rtt_and_version_negotiation_other_alpn(self) -> None:
+        """
+        A client does not send its 0-RTT data again after a Version Negotiation
+        packet if the server selects another application protocol than the session
+        ticket's (RFC 9846 section 4.3.10).
+        """
+        client_ticket, _ = self.create_session_ticket(
+            client_options={"alpn_protocols": ["h3"]},
+            server_options={"alpn_protocols": ["h3"]},
+        )
+
+        with client_and_server(
+            client_options={
+                "alpn_protocols": ["h3", "doq"],
+                "session_ticket": client_ticket,
+            },
+            server_options={
+                "alpn_protocols": ["doq"],
+                "supported_versions": [QuicProtocolVersion.VERSION_2],
+            },
+            handshake=False,
+        ) as (client, server):
+            # The client sends 0-RTT data, and receives a Version Negotiation packet.
+            now = time.time()
+            client.connect(SERVER_ADDR, now=now)
+            client.send_stream_data(0, b"hello")
+            client.datagrams_to_send(now=now)
+            client.receive_datagram(
+                encode_quic_version_negotiation(
+                    source_cid=client._peer_cid.cid,
+                    destination_cid=client.host_cid,
+                    supported_versions=[QuicProtocolVersion.VERSION_2],
+                ),
+                SERVER_ADDR,
+                now=now,
+            )
+
+            roundtrip_until_done(client, server)
+            assert server._close_event is not None
+            self.assertEqual(
+                server._close_event.error_code, QuicErrorCode.APPLICATION_ERROR
+            )
+
     def test_connect_with_0rtt_bad_max_early_data(self) -> None:
         client_ticket = None
         ticket_store = SessionTicketStore()
@@ -5426,6 +5469,47 @@ class QuicConnectionTest(QuicConnectionTestCase):
                             data=b"hello", end_stream=False, stream_id=stream_id
                         ),
                     )
+
+    def test_connect_with_0rtt_client_other_alpn(self) -> None:
+        """
+        A client does not send 0-RTT data if it no longer offers the session ticket's
+        application protocol, or if the ticket does not tell it, as for tickets from
+        before aioquic stored it (RFC 9846 section 4.3.10).
+        """
+        options = {"alpn_protocols": ["doq"]}
+        for alpn_protocol in ["h3", None]:
+            client_ticket, ticket_store = self.create_session_ticket(
+                client_options=options, server_options=options
+            )
+            with (
+                self.subTest(alpn_protocol=alpn_protocol),
+                client_and_server(
+                    client_options={
+                        **options,
+                        "session_ticket": replace(
+                            client_ticket, alpn_protocol=alpn_protocol
+                        ),
+                    },
+                    server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+                    server_options=options,
+                    handshake=False,
+                ) as (client, server),
+            ):
+                client.connect(SERVER_ADDR, now=time.time())
+                client.send_stream_data(0, b"hello")
+                self.assertFalse(client._cryptos[tls.Epoch.ZERO_RTT].send.is_valid())
+                roundtrip_until_done(client, server)
+
+                # The session is resumed, and the data is sent in 1-RTT packets.
+                self.assertTrue(client.tls.session_resumed)
+                self.assertEqual(
+                    [
+                        event.data
+                        for event in iter(server.next_event, None)
+                        if isinstance(event, events.StreamDataReceived)
+                    ],
+                    [b"hello"],
+                )
 
     def test_connect_with_0rtt_invalid_ticket_parameters(self) -> None:
         """
@@ -5549,6 +5633,51 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 ],
                 [("unidirectional", 0)],
             )
+
+    def test_connect_with_0rtt_rejected_and_other_alpn(self) -> None:
+        """
+        A server rejects 0-RTT data if it selects another application protocol than
+        the session ticket's. The client must not send the data again, so it closes
+        the connection if it sent any (RFC 9846 section 4.3.10).
+        """
+        for data in [b"", b"hello"]:
+            client_ticket, ticket_store = self.create_session_ticket(
+                client_options={"alpn_protocols": ["h3"]},
+                server_options={"alpn_protocols": ["h3"]},
+            )
+            self.assertEqual(client_ticket.alpn_protocol, "h3")
+
+            with (
+                self.subTest(data=data),
+                client_and_server(
+                    client_options={
+                        "alpn_protocols": ["h3", "doq"],
+                        "session_ticket": client_ticket,
+                    },
+                    server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+                    server_options={"alpn_protocols": ["doq"]},
+                    handshake=False,
+                ) as (client, server),
+            ):
+                client.connect(SERVER_ADDR, now=time.time())
+                self.assertTrue(client._cryptos[tls.Epoch.ZERO_RTT].send.is_valid())
+                if data:
+                    client.send_stream_data(0, data)
+                roundtrip_until_done(client, server)
+
+                self.assertTrue(server.tls.session_resumed)
+                self.assertFalse(server.tls.early_data_accepted)
+                if data:
+                    closed = events.ConnectionTerminated(
+                        error_code=QuicErrorCode.APPLICATION_ERROR,
+                        frame_type=QuicFrameType.CRYPTO,
+                        reason_phrase="0-RTT data was sent for another ALPN protocol",
+                    )
+                    self.assertEqual(client._close_event, closed)
+                    self.assertEqual(server._close_event, closed)
+                else:
+                    self.assertTrue(client._handshake_complete)
+                    self.assertIsNone(client._close_event)
 
     def test_connect_with_0rtt_rejected_and_reset_stream(self) -> None:
         """

@@ -1640,6 +1640,21 @@ class QuicConnection:
         Callback which is invoked by the TLS engine at most once, when the
         ALPN negotiation completes.
         """
+        # A client must not send its 0-RTT data again if the server selects another
+        # protocol than the session ticket's (RFC 9846 section 4.3.10).
+        session_ticket = self._configuration.session_ticket
+        if (
+            self._is_client
+            and session_ticket is not None
+            and session_ticket.alpn_protocol != alpn_protocol
+            and any(stream.sender.highest_offset for stream in self._streams.values())
+        ):
+            raise QuicConnectionError(
+                error_code=QuicErrorCode.APPLICATION_ERROR,
+                frame_type=self._crypto_frame_type,
+                reason_phrase="0-RTT data was sent for another ALPN protocol",
+            )
+
         # Notify the application.
         self._events.append(events.ProtocolNegotiated(alpn_protocol=alpn_protocol))
 
@@ -1814,6 +1829,14 @@ class QuicConnection:
         # A ticket which does not allow 0-RTT data needs no further checks.
         if ticket.max_early_data_size is None:
             return ticket
+
+        # Reject 0-RTT data sent for another application protocol (RFC 9846 section
+        # 4.3.10).
+        if ticket.alpn_protocol != self.tls.alpn_negotiated:
+            self._logger.info(
+                "Rejecting 0-RTT data as the ticket is for another ALPN protocol"
+            )
+            return replace(ticket, max_early_data_size=None)
 
         # Reject 0-RTT data unless the limits and extensions the client remembers
         # from the ticket are still supported (RFC 9000 section 7.4.1, RFC 9221
@@ -2205,9 +2228,14 @@ class QuicConnection:
             self.tls.session_ticket = self._configuration.session_ticket
 
             # 0-RTT requires a max_early_data_size of 0xffffffff (RFC 9001 section
-            # 4.6.1) and the server's transport parameters (RFC 9000 section 7.4.1).
+            # 4.6.1), an application protocol we still offer (RFC 9846 section 4.3.10)
+            # and the server's transport parameters (RFC 9000 section 7.4.1).
             if session_ticket.max_early_data_size is not None:
-                usable = session_ticket.max_early_data_size == MAX_EARLY_DATA
+                usable = (
+                    session_ticket.max_early_data_size == MAX_EARLY_DATA
+                    and session_ticket.alpn_protocol
+                    in (self._configuration.alpn_protocols or [None])
+                )
                 if usable:
                     try:
                         quic_transport_parameters = self._parse_transport_parameters(
