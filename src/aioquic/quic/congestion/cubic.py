@@ -33,7 +33,6 @@ class CubicCongestionControl(QuicCongestionControl):
         super().__init__(max_datagram_size=max_datagram_size)
         # increase by one segment
         self.additive_increase_factor: int = max_datagram_size
-        self._max_datagram_size: int = max_datagram_size
         self._congestion_recovery_start_time = 0.0
 
         self._rtt_monitor = QuicRttMonitor()
@@ -216,6 +215,13 @@ class CubicCongestionControl(QuicCongestionControl):
         data["cubic-wmax"] = int(self._W_max)
 
         return data
+
+    def update_max_datagram_size(self, *, max_datagram_size: int) -> None:
+        is_initial_window = self._W_max == self.congestion_window
+        super().update_max_datagram_size(max_datagram_size=max_datagram_size)
+        self.additive_increase_factor = max_datagram_size
+        if is_initial_window:
+            self._W_max = self.congestion_window
 
 
 register_congestion_control("cubic", CubicCongestionControl)

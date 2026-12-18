@@ -119,3 +119,17 @@ class RenoCongestionControlTest(TestCase):
         # The window grows by the size of each acknowledged packet.
         self.reno.on_packet_acked(now=1.0, packet=ack_eliciting_packet(sent_time=0.5))
         self.assertEqual(self.reno.congestion_window, (K_INITIAL_WINDOW + 1) * 1280)
+
+    def test_update_max_datagram_size(self) -> None:
+        # The initial window follows the new size.
+        self.reno.update_max_datagram_size(max_datagram_size=1300)
+        self.assertEqual(self.reno.congestion_window, K_INITIAL_WINDOW * 1300)
+
+        # Once the window has changed, it is kept.
+        self.reno.congestion_window = 20000
+        self.reno.update_max_datagram_size(max_datagram_size=1452)
+        self.assertEqual(self.reno.congestion_window, 20000)
+
+        # The minimum window follows the new size.
+        self.reno.on_persistent_congestion()
+        self.assertEqual(self.reno.congestion_window, K_MINIMUM_WINDOW * 1452)

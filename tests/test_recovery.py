@@ -141,6 +141,16 @@ class QuicPacketPacerTest(TestCase):
         self.assertIsNone(self.pacer.next_send_time(now=0.0))
         self.pacer.update_after_send(now=0.0)
 
+    def test_update_max_datagram_size(self) -> None:
+        self.pacer.update_rate(congestion_window=1280000, smoothed_rtt=0.05)
+        self.assertEqual(self.pacer.packet_time, 0.00005)
+
+        # The next rate update spaces the packets by the new size.
+        self.pacer.update_max_datagram_size(max_datagram_size=640)
+        self.assertEqual(self.pacer.packet_time, 0.00005)
+        self.pacer.update_rate(congestion_window=1280000, smoothed_rtt=0.05)
+        self.assertEqual(self.pacer.packet_time, 0.000025)
+
     def test_with_measurement(self) -> None:
         self.assertIsNone(self.pacer.next_send_time(now=0.0))
         self.pacer.update_after_send(now=0.0)
@@ -648,3 +658,8 @@ class QuicPacketRecoveryTest(TestCase):
         self.recovery.reschedule_data(now=2.0, speed_up_handshake=True)
         self.assertEqual(deliveries, [])
         self.assertEqual(list(self.ONE_RTT_SPACE.sent_packets), [0])
+
+    def test_update_max_datagram_size(self) -> None:
+        self.recovery.update_max_datagram_size(max_datagram_size=1452)
+        self.assertEqual(self.recovery._cc._max_datagram_size, 1452)
+        self.assertEqual(self.recovery._pacer._max_datagram_size, 1452)
