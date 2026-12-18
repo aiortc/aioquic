@@ -343,6 +343,21 @@ class QuicPacketRecovery:
         if self._quic_logger is not None:
             self._log_metrics_updated(log_rtt=log_rtt)
 
+    def on_early_data_rejected(self, *, now: float, space: QuicPacketSpace) -> None:
+        """
+        Schedule the data of the 0-RTT packets, which are the only ones sent in
+        `space`, for retransmission, as the server rejected them (RFC 9002 section
+        6.4).
+
+        The packets were not lost, so this is not a congestion event.
+        """
+        self._on_packets_lost(
+            congestion_event=False,
+            now=now,
+            packets=tuple(space.sent_packets.values()),
+            space=space,
+        )
+
     def on_first_flight_rejected(self, *, now: float) -> None:
         """
         Schedule the data of all sent packets for retransmission and reset the

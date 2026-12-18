@@ -1139,6 +1139,97 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             self.assertEqual(client._loss.bytes_in_flight, 0)
             self.assertEvents(client, [])
 
+    def test_connect_with_0rtt_rejected(self) -> None:
+        """
+        Check the client sends its 0-RTT data again along with its FINISHED when the
+        server rejects 0-RTT, and respects the server's limit, which is lower than
+        the session ticket's (RFC 9001 section 4.6.2).
+
+        The 0-RTT packets are no longer in flight (RFC 9002 section 6.4).
+        """
+        client_ticket, ticket_store = self.create_session_ticket()
+
+        with client_and_server(
+            client_options={"session_ticket": client_ticket},
+            handshake=False,
+            server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+            server_options={"max_stream_data": 1000},
+        ) as (client, server):
+            self.watch_timers(client, server)
+
+            # Client sends INITIAL + 0-RTT data.
+            now = 0.0
+            client.connect(SERVER_ADDR, now=now)
+            stream_id = client.get_next_available_stream_id()
+            client.send_stream_data(stream_id, bytes(1500), end_stream=True)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200, 863])
+            self.assertEqual(client.get_timer(), 0.2)
+            self.assertSentPackets(client, [1, 0, 2])
+            self.assertEqual(client._loss.bytes_in_flight, 2063)
+            self.assertEvents(client, [])
+
+            # Server receives INITIAL + 0-RTT data, sends INITIAL + HANDSHAKE.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            server.receive_datagram(items[1][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200])
+            self.assertAlmostEqual(server.get_timer(), 0.25)
+            self.assertSentPackets(server, [1, 1, 0])
+            self.assertEvents(server, [events.ProtocolNegotiated])
+
+            # Client receives INITIAL + HANDSHAKE, sends FINISHED and the data the
+            # server's limit allows.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200, 213])
+            self.assertAlmostEqual(client.get_timer(), 0.4)
+            self.assertSentPackets(client, [0, 1, 2])
+            self.assertEqual(client._loss.bytes_in_flight, 1364)
+            self.assertEvents(
+                client, [events.ProtocolNegotiated] + HANDSHAKE_COMPLETED_EVENTS
+            )
+
+            # Server receives FINISHED and data, sends HANDSHAKE_DONE and raises its
+            # limit.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            server.receive_datagram(items[1][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [233])
+            self.assertAlmostEqual(server.get_timer(), 0.425)
+            self.assertSentPackets(server, [0, 0, 1])
+            self.assertEvents(
+                server,
+                [
+                    events.HandshakeCompleted,
+                    events.StreamDataReceived,
+                    events.StreamDataReceived,
+                ]
+                + HANDSHAKE_COMPLETED_EVENTS[1:],
+            )
+
+            # Client receives HANDSHAKE_DONE and the raised limit, sends the rest of
+            # the data.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [538])
+            self.assertAlmostEqual(client.get_timer(), 0.475)
+            self.assertSentPackets(client, [0, 0, 1])
+            self.assertEvents(client, [])
+
+            # Server receives the rest of the data, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [32])
+            self.assertAlmostEqual(server.get_timer(), 60.25)  # idle timeout
+            self.assertSentPackets(server, [0, 0, 1])
+            self.assertEvents(server, [events.StreamDataReceived])
+
     def test_connect_with_0rtt_without_loss(self) -> None:
         """
         Check the server acknowledges 0-RTT data in 1-RTT packets before the
@@ -5175,6 +5266,47 @@ class QuicConnectionTest(QuicConnectionTestCase):
                     received[event.stream_id] += len(event.data)
             self.assertEqual(received, {0: 4096, 2: 4096})
 
+    def test_connect_with_0rtt_and_version_negotiation_lowered_limits(self) -> None:
+        """
+        A client which cannot use its session ticket after a Version Negotiation
+        packet sends its 0-RTT data again within the server's limits.
+        """
+        client_ticket, ticket_store = self.create_session_ticket()
+
+        with client_and_server(
+            client_options={"session_ticket": client_ticket},
+            server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+            server_options={
+                "max_stream_data": 1000,
+                "supported_versions": [QuicProtocolVersion.VERSION_2],
+            },
+            handshake=False,
+        ) as (client, server):
+            # The client sends 0-RTT data, and receives a Version Negotiation packet.
+            now = time.time()
+            client.connect(SERVER_ADDR, now=now)
+            client.send_stream_data(0, bytes(1500), end_stream=True)
+            client.datagrams_to_send(now=now)
+            client.receive_datagram(
+                encode_quic_version_negotiation(
+                    source_cid=client._peer_cid.cid,
+                    destination_cid=client.host_cid,
+                    supported_versions=[QuicProtocolVersion.VERSION_2],
+                ),
+                SERVER_ADDR,
+                now=now,
+            )
+
+            roundtrip_until_done(client, server)
+            self.assertEqual(
+                sum(
+                    len(event.data)
+                    for event in iter(server.next_event, None)
+                    if isinstance(event, events.StreamDataReceived)
+                ),
+                1500,
+            )
+
     def test_connect_with_0rtt_bad_max_early_data(self) -> None:
         client_ticket = None
         ticket_store = SessionTicketStore()
@@ -5323,6 +5455,137 @@ class QuicConnectionTest(QuicConnectionTestCase):
         ]:
             with self.subTest(name=name):
                 self.check_0rtt_rejected(server_options={name: value})
+
+    def test_connect_with_0rtt_rejected_and_lowered_limits(self) -> None:
+        """
+        A client whose 0-RTT data is rejected sends it again within the server's
+        limits, which may be lower than what it sent in 0-RTT packets (RFC 9001
+        section 4.6.2).
+        """
+
+        def lower_max_streams(server: QuicConnection) -> None:
+            for limit in [
+                server._local_max_streams_bidi,
+                server._local_max_streams_uni,
+            ]:
+                limit.sent = limit.value = 1
+
+        cases: list[tuple[str, dict[str, Any]]] = [
+            ("max_data", {"server_options": {"max_data": 1000}}),
+            ("max_stream_data", {"server_options": {"max_stream_data": 1000}}),
+            ("max_streams", {"server_patch": lower_max_streams}),
+        ]
+        stream_ids = [0, 2, 4, 6]
+        for name, options in cases:
+            client_ticket, ticket_store = self.create_session_ticket()
+            with (
+                self.subTest(name=name),
+                client_and_server(
+                    client_options={"session_ticket": client_ticket},
+                    server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+                    handshake=False,
+                    **options,
+                ) as (client, server),
+            ):
+                client.connect(SERVER_ADDR, now=time.time())
+                for stream_id in stream_ids:
+                    client.send_stream_data(stream_id, bytes(1500), end_stream=True)
+
+                # Once the server ends stream 0, it allows stream 4 if it did not.
+                received: Counter[int] = Counter()
+                roundtrip_until_done(client, server)
+                server.send_stream_data(0, b"", end_stream=True)
+                roundtrip_until_done(server, client)
+                for event in iter(server.next_event, None):
+                    if isinstance(event, events.StreamDataReceived):
+                        received[event.stream_id] += len(event.data)
+                self.assertEqual(received, dict.fromkeys(stream_ids, 1500))
+                self.assertEqual(client._remote_max_data_used, 6000)
+
+    def test_connect_with_0rtt_rejected_and_omitted_limits(self) -> None:
+        """
+        A limit which the server omits when it rejects 0-RTT has its default value
+        (RFC 9000 section 18.2), whatever the session ticket's limit.
+        """
+        client_ticket, ticket_store = self.create_session_ticket()
+
+        def omit_limits(server: QuicConnection) -> None:
+            real_serialize = server._serialize_transport_parameters
+
+            def patched_serialize() -> bytes:
+                with (
+                    patch.object(server, "_local_active_connection_id_limit", None),
+                    patch.object(server._local_max_streams_uni, "value", None),
+                ):
+                    return real_serialize()
+
+            server._serialize_transport_parameters = (  # type: ignore[method-assign]
+                patched_serialize
+            )
+
+        with client_and_server(
+            client_options={"session_ticket": client_ticket},
+            server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+            server_patch=omit_limits,
+            handshake=False,
+        ) as (client, server):
+            client.connect(SERVER_ADDR, now=time.time())
+            client.send_stream_data(2, b"hello")
+            roundtrip(client, server)
+            self.assertTrue(client._handshake_complete)
+            self.assertTrue(client._streams[2].is_blocked)
+            self.assertEqual(len(client._host_cids), 2)
+
+            # The client tells the server that it wants to open the stream.
+            client.datagrams_to_send(now=time.time())
+            log = client.configuration.quic_logger.to_dict()
+            self.assertEqual(
+                [
+                    (frame["stream_type"], frame["limit"])
+                    for event in log["traces"][0]["events"]
+                    if event["name"] == "quic:packet_sent"
+                    for frame in event["data"]["frames"]
+                    if frame["frame_type"] == "streams_blocked"
+                ],
+                [("unidirectional", 0)],
+            )
+
+    def test_connect_with_0rtt_rejected_and_reset_stream(self) -> None:
+        """
+        A client whose 0-RTT data is rejected resets a stream with a final size of
+        zero, as the server received none of its data.
+        """
+        client_ticket, ticket_store = self.create_session_ticket()
+
+        with client_and_server(
+            client_options={"session_ticket": client_ticket},
+            server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+            server_options={"max_stream_data": 1000},
+            handshake=False,
+        ) as (client, server):
+            # The client sends data, then a RESET_STREAM, in 0-RTT packets.
+            now = time.time()
+            client.connect(SERVER_ADDR, now=now)
+            client.send_stream_data(0, bytes(1500))
+            items = client.datagrams_to_send(now=now)
+            client.reset_stream(0, error_code=QuicErrorCode.NO_ERROR)
+            items += client.datagrams_to_send(now=now)
+            self.assertSentPackets(client, [1, 0, 3])
+            for data, _ in items:
+                server.receive_datagram(data, CLIENT_ADDR, now=now)
+
+            roundtrip_until_done(server, client)
+            self.assertEqual(
+                [
+                    event
+                    for event in iter(server.next_event, None)
+                    if isinstance(
+                        event, (events.StreamDataReceived, events.StreamReset)
+                    )
+                ],
+                [events.StreamReset(error_code=QuicErrorCode.NO_ERROR, stream_id=0)],
+            )
+            self.assertEqual(server._streams[0].receiver.highest_offset, 0)
 
     def test_connect_with_0rtt_unknown_ticket(self) -> None:
         """

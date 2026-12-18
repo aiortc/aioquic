@@ -405,6 +405,7 @@ class QuicConnection:
         self._cryptos_initial: dict[int, CryptoPair] = {}
         self._crypto_buffers: dict[tls.Epoch, Buffer] = {}
         self._crypto_frame_type: int | None = None
+        self._crypto_packet_time = 0.0
         self._crypto_packet_version: int | None = None
         self._crypto_retransmitted = False
         self._crypto_streams: dict[tls.Epoch, QuicStream] = {}
@@ -2448,6 +2449,7 @@ class QuicConnection:
             # - _handle_tls_extensions
             # - _update_traffic_key
             self._crypto_frame_type = frame_type
+            self._crypto_packet_time = context.time
             self._crypto_packet_version = context.version
             try:
                 self.tls.handle_message(event.data, self._crypto_buffers)
@@ -3868,12 +3870,13 @@ class QuicConnection:
                 quic_transport_parameters.version_information
             )
 
-        if quic_transport_parameters.active_connection_id_limit is not None:
-            self._remote_active_connection_id_limit = (
-                quic_transport_parameters.active_connection_id_limit
-            )
+        # The handshake's parameters replace those of the session ticket, so limits
+        # which are absent get their default value (RFC 9000 section 18.2).
+        self._remote_active_connection_id_limit = (
+            quic_transport_parameters.active_connection_id_limit or 2
+        )
         # A peer which advertises 0, or nothing, has no preference (RFC 9000
-        # section 10.1). The handshake's parameters replace those of the ticket.
+        # section 10.1).
         if quic_transport_parameters.max_idle_timeout:
             self._remote_max_idle_timeout = (
                 quic_transport_parameters.max_idle_timeout / 1000.0
@@ -3908,8 +3911,7 @@ class QuicConnection:
             "max_streams_uni",
         ]:
             value = getattr(quic_transport_parameters, "initial_" + param)
-            if value is not None:
-                setattr(self, "_remote_" + param, value)
+            setattr(self, "_remote_" + param, value or 0)
 
         # Streams opened before the peer's limits were known can now be sent.
         self._unblock_streams(is_unidirectional=False)
@@ -3991,6 +3993,29 @@ class QuicConnection:
             peer_cid=network_path.peer_cid.cid,
             now=now,
         )
+
+    def _rewind_streams(self) -> None:
+        """
+        Prepare a client's streams to be sent from the start, as the server did not
+        process any 0-RTT packet (RFC 9001 section 4.6.2).
+
+        The streams are blocked until the server's limits are applied, which may be
+        lower than those of the session ticket.
+        """
+        self._loss.on_early_data_rejected(
+            now=self._crypto_packet_time, space=self._spaces[tls.Epoch.ONE_RTT]
+        )
+        self._remote_max_data_used = 0
+        self._streams_blocked_bidi.clear()
+        self._streams_blocked_uni.clear()
+        for stream in self._streams.values():
+            stream.is_blocked = True
+            stream.sender.highest_offset = 0
+            if stream_is_unidirectional(stream.stream_id):
+                self._streams_blocked_uni.append(stream)
+            else:
+                self._streams_blocked_bidi.append(stream)
+        self._streams_blocked_pending = True
 
     def _serialize_transport_parameters(self) -> bytes:
         quic_transport_parameters = QuicTransportParameters(
@@ -4146,6 +4171,8 @@ class QuicConnection:
                 and epoch == tls.Epoch.ONE_RTT
                 and self._pending_server_transport_parameters is not None
             ):
+                if not self.tls.early_data_accepted:
+                    self._rewind_streams()
                 self._apply_transport_parameters(
                     self._pending_server_transport_parameters
                 )
