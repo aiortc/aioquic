@@ -7,6 +7,7 @@ from typing import cast
 from ..quic.configuration import QuicConfiguration
 from ..quic.connection import NetworkAddress, QuicConnection, QuicTokenHandler
 from ..tls import SessionTicketHandler
+from .fragmentation import prevent_fragmentation
 from .protocol import QuicConnectionProtocol, QuicStreamHandler
 
 __all__ = ["connect"]
@@ -95,6 +96,8 @@ async def connect(
         sock=sock,
     )
     protocol = cast(QuicConnectionProtocol, protocol)
+    if prevent_fragmentation(transport):
+        connection.enable_path_mtu_discovery()
     try:
         protocol.connect(addr, transmit=wait_connected)
         if wait_connected:

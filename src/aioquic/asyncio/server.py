@@ -23,6 +23,7 @@ from ..quic.packet import (
 from ..quic.packet_builder import QuicPacketBuilder
 from ..quic.retry import QuicRetryTokenHandler
 from ..tls import SessionTicketFetcher, SessionTicketHandler
+from .fragmentation import prevent_fragmentation
 from .protocol import QuicConnectionProtocol, QuicStreamHandler
 
 __all__ = ["serve"]
@@ -72,6 +73,7 @@ class QuicServer(asyncio.DatagramProtocol):
         self._configuration = configuration
         self._create_protocol = create_protocol
         self._loop = asyncio.get_running_loop()
+        self._path_mtu_discovery = False
         self._protocols: dict[bytes, QuicConnectionProtocol] = {}
         self._session_ticket_fetcher = session_ticket_fetcher
         self._session_ticket_handler = session_ticket_handler
@@ -95,6 +97,7 @@ class QuicServer(asyncio.DatagramProtocol):
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = cast(asyncio.DatagramTransport, transport)
+        self._path_mtu_discovery = prevent_fragmentation(transport)
 
     def datagram_received(self, data: bytes | str, addr: NetworkAddress) -> None:
         data = cast(bytes, data)
@@ -191,6 +194,8 @@ class QuicServer(asyncio.DatagramProtocol):
                 session_ticket_fetcher=self._session_ticket_fetcher,
                 session_ticket_handler=self._session_ticket_handler,
             )
+            if self._path_mtu_discovery:
+                connection.enable_path_mtu_discovery()
             protocol = self._create_protocol(
                 connection, stream_handler=self._stream_handler
             )

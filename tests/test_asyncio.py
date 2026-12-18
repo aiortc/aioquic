@@ -616,6 +616,28 @@ class HighLevelTest(TestCase):
                 await client.ping()
 
     @asynctest
+    async def test_path_mtu_discovery(self) -> None:
+        for supported, size in ((True, 1452), (False, 1200)):
+            with (
+                self.subTest(supported=supported),
+                patch(
+                    "aioquic.asyncio.client.prevent_fragmentation",
+                    return_value=supported,
+                ),
+                patch(
+                    "aioquic.asyncio.server.prevent_fragmentation",
+                    return_value=supported,
+                ),
+            ):
+                async with self.run_client_and_server() as (client, server):
+                    # Leave time for both probes to be acknowledged.
+                    for i in range(3):
+                        await client.ping()
+                        await server.ping()
+                    self.assertEqual(client._quic._max_datagram_size, size)
+                    self.assertEqual(server._quic._max_datagram_size, size)
+
+    @asynctest
     async def test_ping(self) -> None:
         async with self.run_server() as server_port:
             configuration = QuicConfiguration(is_client=True)
