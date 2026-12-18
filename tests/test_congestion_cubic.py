@@ -416,3 +416,23 @@ class CubicCongestionControlTest(TestCase):
         )
 
         self.assertAlmostEqual(cubic.congestion_window, expected)
+
+    def test_update_max_datagram_size(self) -> None:
+        cubic = CubicCongestionControl(1200)
+
+        # The initial window follows the new size.
+        cubic.update_max_datagram_size(max_datagram_size=1300)
+        self.assertEqual(cubic.additive_increase_factor, 1300)
+        self.assertEqual(cubic.congestion_window, K_INITIAL_WINDOW * 1300)
+        self.assertEqual(cubic._W_max, K_INITIAL_WINDOW * 1300)
+
+        # Once the window has changed, it is kept.
+        cubic.congestion_window = 20000
+        cubic.update_max_datagram_size(max_datagram_size=1452)
+        self.assertEqual(cubic.additive_increase_factor, 1452)
+        self.assertEqual(cubic.congestion_window, 20000)
+        self.assertEqual(cubic._W_max, K_INITIAL_WINDOW * 1300)
+
+        # The minimum window follows the new size.
+        cubic.on_persistent_congestion()
+        self.assertEqual(cubic.congestion_window, K_MINIMUM_WINDOW * 1452)

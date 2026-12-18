@@ -108,6 +108,12 @@ class QuicPacketPacer:
             )
             self.evaluation_time = now
 
+    def update_max_datagram_size(self, *, max_datagram_size: int) -> None:
+        """
+        Change the maximum datagram size, starting with the next rate update.
+        """
+        self._max_datagram_size = max_datagram_size
+
     def update_rate(self, congestion_window: int, smoothed_rtt: float) -> None:
         pacing_rate = congestion_window / max(smoothed_rtt, K_MICRO_SECOND)
         self.packet_time = max(
@@ -484,6 +490,13 @@ class QuicPacketRecovery:
 
         # Ensure an ACK-eliciting packet is sent.
         self._send_probe()
+
+    def update_max_datagram_size(self, *, max_datagram_size: int) -> None:
+        """
+        Change the maximum datagram size used for congestion control and pacing.
+        """
+        self._cc.update_max_datagram_size(max_datagram_size=max_datagram_size)
+        self._pacer.update_max_datagram_size(max_datagram_size=max_datagram_size)
 
     def _detect_loss(self, *, now: float, space: QuicPacketSpace) -> None:
         """

@@ -20,6 +20,7 @@ class QuicCongestionControl(abc.ABC):
 
     def __init__(self, *, max_datagram_size: int) -> None:
         self.congestion_window = K_INITIAL_WINDOW * max_datagram_size
+        self._max_datagram_size = max_datagram_size
 
     @abc.abstractmethod
     def on_packet_acked(self, *, now: float, packet: QuicSentPacket) -> None: ...
@@ -49,6 +50,17 @@ class QuicCongestionControl(abc.ABC):
         if self.ssthresh is not None:
             data["ssthresh"] = self.ssthresh
         return data
+
+    def update_max_datagram_size(self, *, max_datagram_size: int) -> None:
+        """
+        Change the maximum datagram size.
+
+        The congestion window is kept, unless it still has its initial value, which
+        depends on this size (RFC 9002 section 7.2).
+        """
+        if self.congestion_window == K_INITIAL_WINDOW * self._max_datagram_size:
+            self.congestion_window = K_INITIAL_WINDOW * max_datagram_size
+        self._max_datagram_size = max_datagram_size
 
 
 class QuicCongestionControlFactory(Protocol):
