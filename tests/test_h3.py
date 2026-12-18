@@ -5,7 +5,7 @@ import time
 from typing import Any
 from unittest.mock import patch
 
-from aioquic.buffer import UINT_VAR_MAX, Buffer, encode_uint_var
+from aioquic.buffer import UINT_VAR_MAX, BufferWriter, encode_uint_var
 from aioquic.h3.connection import (
     H3_ALPN,
     MAX_FIELD_SECTION_SIZE,
@@ -5269,25 +5269,25 @@ class H3ParserTest(TestCase):
         self.assertFalse(is_interim_response([(b"x-foo", b"bar")]))
 
     def test_parse_settings_duplicate_identifier(self) -> None:
-        buf = Buffer(capacity=1024)
+        buf = BufferWriter()
         buf.push_uint_var(1)
         buf.push_uint_var(123)
         buf.push_uint_var(1)
         buf.push_uint_var(456)
 
         with self.assertRaises(SettingsError) as cm:
-            parse_settings(buf.data)
+            parse_settings(bytes(buf))
         self.assertEqual(
             cm.exception.reason_phrase, "Setting identifier 0x1 is included twice"
         )
 
     def test_parse_settings_reserved_identifier(self) -> None:
-        buf = Buffer(capacity=1024)
+        buf = BufferWriter()
         buf.push_uint_var(0)
         buf.push_uint_var(123)
 
         with self.assertRaises(SettingsError) as cm:
-            parse_settings(buf.data)
+            parse_settings(bytes(buf))
         self.assertEqual(
             cm.exception.reason_phrase, "Setting identifier 0x0 is reserved"
         )

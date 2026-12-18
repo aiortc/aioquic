@@ -138,11 +138,10 @@ def get_retry_integrity_tag(
     Calculate the integrity tag for a RETRY packet.
     """
     # build Retry pseudo packet
-    buf = Buffer(capacity=1 + len(original_destination_cid) + len(packet_without_tag))
+    buf = BufferWriter()
     buf.push_uint8(len(original_destination_cid))
     buf.push_bytes(original_destination_cid)
     buf.push_bytes(packet_without_tag)
-    assert buf.eof()
 
     if version == QuicProtocolVersion.VERSION_2:
         aead_key = RETRY_AEAD_KEY_VERSION_2
@@ -153,7 +152,7 @@ def get_retry_integrity_tag(
 
     # run AES-128-GCM
     aead = AESGCM(aead_key)
-    integrity_tag = aead.encrypt(aead_nonce, b"", buf.data)
+    integrity_tag = aead.encrypt(aead_nonce, b"", bytes(buf))
     assert len(integrity_tag) == RETRY_INTEGRITY_TAG_SIZE
     return integrity_tag
 
@@ -292,13 +291,7 @@ def encode_quic_retry(
     retry_token: bytes,
     unused: int = 0,
 ) -> bytes:
-    buf = Buffer(
-        capacity=7
-        + len(destination_cid)
-        + len(source_cid)
-        + len(retry_token)
-        + RETRY_INTEGRITY_TAG_SIZE
-    )
+    buf = BufferWriter()
     buf.push_uint8(encode_long_header_first_byte(version, QuicPacketType.RETRY, unused))
     buf.push_uint32(version)
     buf.push_uint8(len(destination_cid))
@@ -307,21 +300,15 @@ def encode_quic_retry(
     buf.push_bytes(source_cid)
     buf.push_bytes(retry_token)
     buf.push_bytes(
-        get_retry_integrity_tag(buf.data, original_destination_cid, version=version)
+        get_retry_integrity_tag(bytes(buf), original_destination_cid, version=version)
     )
-    assert buf.eof()
-    return buf.data
+    return bytes(buf)
 
 
 def encode_quic_version_negotiation(
     source_cid: bytes, destination_cid: bytes, supported_versions: list[int]
 ) -> bytes:
-    buf = Buffer(
-        capacity=7
-        + len(destination_cid)
-        + len(source_cid)
-        + 4 * len(supported_versions)
-    )
+    buf = BufferWriter()
     buf.push_uint8(os.urandom(1)[0] | PACKET_LONG_HEADER)
     buf.push_uint32(QuicProtocolVersion.NEGOTIATION)
     buf.push_uint8(len(destination_cid))
@@ -330,7 +317,7 @@ def encode_quic_version_negotiation(
     buf.push_bytes(source_cid)
     for version in supported_versions:
         buf.push_uint32(version)
-    return buf.data
+    return bytes(buf)
 
 
 # TLS EXTENSION
@@ -435,7 +422,7 @@ def pull_quic_preferred_address(buf: Buffer) -> QuicPreferredAddress:
 
 
 def push_quic_preferred_address(
-    buf: Buffer, preferred_address: QuicPreferredAddress
+    buf: BufferWriter, preferred_address: QuicPreferredAddress
 ) -> None:
     if preferred_address.ipv4_address is not None:
         buf.push_bytes(ipaddress.IPv4Address(preferred_address.ipv4_address[0]).packed)
@@ -474,7 +461,7 @@ def pull_quic_version_information(buf: Buffer, length: int) -> QuicVersionInform
 
 
 def push_quic_version_information(
-    buf: Buffer, version_information: QuicVersionInformation
+    buf: BufferWriter, version_information: QuicVersionInformation
 ) -> None:
     buf.push_uint32(version_information.chosen_version)
     for version in version_information.available_versions:
@@ -515,12 +502,12 @@ def pull_quic_transport_parameters(buf: Buffer) -> QuicTransportParameters:
 
 
 def push_quic_transport_parameters(
-    buf: Buffer, params: QuicTransportParameters
+    buf: BufferWriter, params: QuicTransportParameters
 ) -> None:
     for param_id, (param_name, param_type) in PARAMS.items():
         param_value = getattr(params, param_name)
         if param_value is not None and param_value is not False:
-            param_buf = Buffer(capacity=65536)
+            param_buf = BufferWriter()
             if param_type is int:
                 param_buf.push_uint_var(param_value)
             elif param_type is bytes:
@@ -530,8 +517,8 @@ def push_quic_transport_parameters(
             elif param_type is QuicVersionInformation:
                 push_quic_version_information(param_buf, param_value)
             buf.push_uint_var(param_id)
-            buf.push_uint_var(param_buf.tell())
-            buf.push_bytes(param_buf.data)
+            buf.push_uint_var(len(param_buf))
+            buf.push_bytes(param_buf)
 
 
 # FRAMES

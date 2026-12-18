@@ -37,7 +37,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from OpenSSL import crypto
 
-from .buffer import Buffer, BufferReadError
+from .buffer import Buffer, BufferReadError, BufferWriter
 
 TLS_VERSION_1_2 = 0x0303
 TLS_VERSION_1_3 = 0x0304
@@ -450,19 +450,16 @@ def pull_block(buf: Buffer, capacity: int) -> Generator:
 
 
 @contextmanager
-def push_block(buf: Buffer, capacity: int) -> Generator:
+def push_block(buf: BufferWriter, capacity: int) -> Generator:
     """
     Context manager to push a variable-length block, with `capacity` bytes
     to write the length.
     """
-    start = buf.tell() + capacity
-    buf.seek(start)
+    start = len(buf)
+    buf.push_bytes(bytes(capacity))
     yield
-    end = buf.tell()
-    length = end - start
-    buf.seek(start - capacity)
-    buf.push_bytes(length.to_bytes(capacity, byteorder="big"))
-    buf.seek(end)
+    length = len(buf) - start - capacity
+    buf[start : start + capacity] = length.to_bytes(capacity, byteorder="big")
 
 
 # LISTS
@@ -491,7 +488,7 @@ def pull_list(buf: Buffer, capacity: int, func: Callable[[], T]) -> list[T]:
 
 
 def push_list(
-    buf: Buffer, capacity: int, func: Callable[[T], None], values: Sequence[T]
+    buf: BufferWriter, capacity: int, func: Callable[[T], None], values: Sequence[T]
 ) -> None:
     """
     Push a list of items.
@@ -509,7 +506,7 @@ def pull_opaque(buf: Buffer, capacity: int) -> bytes:
         return buf.pull_bytes(length)
 
 
-def push_opaque(buf: Buffer, capacity: int, value: bytes) -> None:
+def push_opaque(buf: BufferWriter, capacity: int, value: bytes) -> None:
     """
     Push an opaque value prefix by a length.
     """
@@ -539,7 +536,7 @@ def pull_extensions(buf: Buffer, func: Callable[[int, int], None]) -> None:
 
 
 @contextmanager
-def push_extension(buf: Buffer, extension_type: int) -> Generator:
+def push_extension(buf: BufferWriter, extension_type: int) -> Generator:
     buf.push_uint16(extension_type)
     with push_block(buf, 2):
         yield
@@ -563,7 +560,7 @@ def pull_server_name(buf: Buffer) -> str:
             raise AlertDecodeError("ServerName is not ASCII")
 
 
-def push_server_name(buf: Buffer, server_name: str) -> None:
+def push_server_name(buf: BufferWriter, server_name: str) -> None:
     with push_block(buf, 2):
         buf.push_uint8(NameType.HOST_NAME)
         push_opaque(buf, 2, server_name.encode("ascii"))
@@ -581,7 +578,7 @@ def pull_key_share(buf: Buffer) -> KeyShareEntry:
     return (group, data)
 
 
-def push_key_share(buf: Buffer, value: KeyShareEntry) -> None:
+def push_key_share(buf: BufferWriter, value: KeyShareEntry) -> None:
     buf.push_uint16(value[0])
     push_opaque(buf, 2, value[1])
 
@@ -599,7 +596,7 @@ def pull_alpn_protocol(buf: Buffer) -> str:
         raise SkipItem
 
 
-def push_alpn_protocol(buf: Buffer, protocol: str) -> None:
+def push_alpn_protocol(buf: BufferWriter, protocol: str) -> None:
     push_opaque(buf, 1, protocol.encode("ascii"))
 
 
@@ -620,7 +617,7 @@ def pull_psk_identity(buf: Buffer) -> PskIdentity:
     return (identity, obfuscated_ticket_age)
 
 
-def push_psk_identity(buf: Buffer, entry: PskIdentity) -> None:
+def push_psk_identity(buf: BufferWriter, entry: PskIdentity) -> None:
     push_opaque(buf, 2, entry[0])
     buf.push_uint32(entry[1])
 
@@ -629,7 +626,7 @@ def pull_psk_binder(buf: Buffer) -> bytes:
     return pull_opaque(buf, 1)
 
 
-def push_psk_binder(buf: Buffer, binder: bytes) -> None:
+def push_psk_binder(buf: BufferWriter, binder: bytes) -> None:
     push_opaque(buf, 1, binder)
 
 
@@ -640,7 +637,7 @@ def pull_offered_psks(buf: Buffer) -> OfferedPsks:
     )
 
 
-def push_offered_psks(buf: Buffer, pre_shared_key: OfferedPsks) -> None:
+def push_offered_psks(buf: BufferWriter, pre_shared_key: OfferedPsks) -> None:
     push_list(
         buf,
         2,
@@ -768,7 +765,7 @@ def pull_client_hello(buf: Buffer) -> ClientHello:
     return hello
 
 
-def push_client_hello(buf: Buffer, hello: ClientHello) -> None:
+def push_client_hello(buf: BufferWriter, hello: ClientHello) -> None:
     buf.push_uint8(HandshakeType.CLIENT_HELLO)
     with push_block(buf, 3):
         buf.push_uint16(TLS_VERSION_1_2)
@@ -884,7 +881,7 @@ def pull_server_hello(buf: Buffer) -> ServerHello:
     return hello
 
 
-def push_server_hello(buf: Buffer, hello: ServerHello) -> None:
+def push_server_hello(buf: BufferWriter, hello: ServerHello) -> None:
     buf.push_uint8(HandshakeType.SERVER_HELLO)
     with push_block(buf, 3):
         buf.push_uint16(TLS_VERSION_1_2)
@@ -956,7 +953,9 @@ def pull_new_session_ticket(buf: Buffer) -> NewSessionTicket:
     return new_session_ticket
 
 
-def push_new_session_ticket(buf: Buffer, new_session_ticket: NewSessionTicket) -> None:
+def push_new_session_ticket(
+    buf: BufferWriter, new_session_ticket: NewSessionTicket
+) -> None:
     buf.push_uint8(HandshakeType.NEW_SESSION_TICKET)
     with push_block(buf, 3):
         buf.push_uint32(new_session_ticket.ticket_lifetime)
@@ -1010,7 +1009,9 @@ def pull_encrypted_extensions(buf: Buffer) -> EncryptedExtensions:
     return extensions
 
 
-def push_encrypted_extensions(buf: Buffer, extensions: EncryptedExtensions) -> None:
+def push_encrypted_extensions(
+    buf: BufferWriter, extensions: EncryptedExtensions
+) -> None:
     buf.push_uint8(HandshakeType.ENCRYPTED_EXTENSIONS)
     with push_block(buf, 3):
         with push_block(buf, 2):
@@ -1060,12 +1061,12 @@ def pull_certificate(buf: Buffer) -> Certificate:
     return certificate
 
 
-def push_certificate(buf: Buffer, certificate: Certificate) -> None:
+def push_certificate(buf: BufferWriter, certificate: Certificate) -> None:
     buf.push_uint8(HandshakeType.CERTIFICATE)
     with push_block(buf, 3):
         push_opaque(buf, 1, certificate.request_context)
 
-        def push_certificate_entry(buf: Buffer, entry: CertificateEntry) -> None:
+        def push_certificate_entry(buf: BufferWriter, entry: CertificateEntry) -> None:
             push_opaque(buf, 3, entry[0])
             push_opaque(buf, 2, entry[1])
 
@@ -1104,7 +1105,7 @@ def pull_certificate_request(buf: Buffer) -> CertificateRequest:
 
 
 def push_certificate_request(
-    buf: Buffer, certificate_request: CertificateRequest
+    buf: BufferWriter, certificate_request: CertificateRequest
 ) -> None:
     buf.push_uint8(HandshakeType.CERTIFICATE_REQUEST)
     with push_block(buf, 3):
@@ -1136,7 +1137,7 @@ def pull_certificate_verify(buf: Buffer) -> CertificateVerify:
     return CertificateVerify(algorithm=algorithm, signature=signature)
 
 
-def push_certificate_verify(buf: Buffer, verify: CertificateVerify) -> None:
+def push_certificate_verify(buf: BufferWriter, verify: CertificateVerify) -> None:
     buf.push_uint8(HandshakeType.CERTIFICATE_VERIFY)
     with push_block(buf, 3):
         buf.push_uint16(verify.algorithm)
@@ -1157,7 +1158,7 @@ def pull_finished(buf: Buffer) -> Finished:
     return finished
 
 
-def push_finished(buf: Buffer, finished: Finished) -> None:
+def push_finished(buf: BufferWriter, finished: Finished) -> None:
     buf.push_uint8(HandshakeType.FINISHED)
     push_opaque(buf, 3, finished.verify_data)
 
@@ -1427,11 +1428,11 @@ def signature_algorithm_params(signature_algorithm: int) -> tuple:
 
 @contextmanager
 def push_message(
-    key_schedule: KeySchedule | KeyScheduleProxy, buf: Buffer
+    key_schedule: KeySchedule | KeyScheduleProxy, buf: BufferWriter
 ) -> Generator:
-    hash_start = buf.tell()
+    hash_start = len(buf)
     yield
-    key_schedule.update_hash(buf.data_slice(hash_start, buf.tell()))
+    key_schedule.update_hash(bytes(buf[hash_start:]))
 
 
 # callback types
@@ -1620,7 +1621,7 @@ class Context:
         return self._session_resumed
 
     def handle_message(
-        self, input_data: bytes, output_buf: dict[Epoch, Buffer]
+        self, input_data: bytes, output_buf: dict[Epoch, BufferWriter]
     ) -> None:
         if self.state == State.CLIENT_HANDSHAKE_START:
             self._client_send_hello(output_buf[Epoch.INITIAL])
@@ -1656,7 +1657,10 @@ class Context:
                 raise AlertDecodeError("Could not parse TLS message")
 
     def _handle_reassembled_message(
-        self, message_type: int, input_buf: Buffer, output_buf: dict[Epoch, Buffer]
+        self,
+        message_type: int,
+        input_buf: Buffer,
+        output_buf: dict[Epoch, BufferWriter],
     ) -> None:
         # client states
 
@@ -1805,7 +1809,7 @@ class Context:
         except InvalidSignature:
             raise AlertDecryptError
 
-    def _client_send_hello(self, output_buf: Buffer) -> None:
+    def _client_send_hello(self, output_buf: BufferWriter) -> None:
         # Only send key shares for our two preferred groups (RFC 9846 section
         # 4.3.8), as each one costs a key generation and bytes on the wire. A
         # server which only supports another of our groups asks for it with a
@@ -1860,7 +1864,7 @@ class Context:
         self._client_push_hello(output_buf, hello)
         self._set_state(State.CLIENT_EXPECT_SERVER_HELLO)
 
-    def _client_push_hello(self, output_buf: Buffer, hello: ClientHello) -> None:
+    def _client_push_hello(self, output_buf: BufferWriter, hello: ClientHello) -> None:
         """
         Send a ClientHello, with our PSK unless a HelloRetryRequest selected a
         cipher suite with another hash (RFC 9846 section 4.2.4).
@@ -1898,7 +1902,7 @@ class Context:
         self._key_schedule_proxy.update_hash(self._hello_retry_transcript)
 
         with push_message(self._key_schedule_proxy, output_buf):
-            hello_start = output_buf.tell()
+            hello_start = len(output_buf)
             push_client_hello(output_buf, hello)
 
             # The pre_shared_key is only set by the PSK setup above, which also
@@ -1907,18 +1911,15 @@ class Context:
                 # The binder is computed over the ClientHello truncated before
                 # the binders list, then written over its zero-filled
                 # placeholder (RFC 9846 section 4.3.11.2).
-                binder_start = output_buf.tell() - binder_length
+                binder_start = len(output_buf) - binder_length
                 binders_start = binder_start - 3
                 self._key_schedule_psk.update_hash(self._hello_retry_transcript)
                 self._key_schedule_psk.update_hash(
-                    output_buf.data_slice(hello_start, binders_start)
+                    bytes(output_buf[hello_start:binders_start])
                 )
                 binder = self._key_schedule_psk.finished_verify_data(binder_key)
-                output_buf.seek(binder_start)
-                output_buf.push_bytes(binder)
-                self._key_schedule_psk.update_hash(
-                    output_buf.data_slice(binders_start, output_buf.tell())
-                )
+                output_buf[binder_start:] = binder
+                self._key_schedule_psk.update_hash(bytes(output_buf[binders_start:]))
 
                 # calculate early data key
                 if hello.early_data:
@@ -1932,7 +1933,7 @@ class Context:
 
         self._client_hello = hello
 
-    def _client_handle_hello(self, input_buf: Buffer, output_buf: Buffer) -> None:
+    def _client_handle_hello(self, input_buf: Buffer, output_buf: BufferWriter) -> None:
         peer_hello = pull_server_hello(input_buf)
 
         # A HelloRetryRequest is a ServerHello with a special random, and both
@@ -2050,7 +2051,7 @@ class Context:
         peer_hello: ServerHello,
         cipher_suite: CipherSuite,
         input_buf: Buffer,
-        output_buf: Buffer,
+        output_buf: BufferWriter,
     ) -> None:
         # Only one HelloRetryRequest is allowed (RFC 9846 section 4.2.4).
         if self._hello_retry_request is not None:
@@ -2213,7 +2214,9 @@ class Context:
         self.key_schedule.update_hash(input_buf.data)
         self._set_state(State.CLIENT_EXPECT_FINISHED)
 
-    def _client_handle_finished(self, input_buf: Buffer, output_buf: Buffer) -> None:
+    def _client_handle_finished(
+        self, input_buf: Buffer, output_buf: BufferWriter
+    ) -> None:
         finished = pull_finished(input_buf)
 
         # check verify data
@@ -2309,17 +2312,17 @@ class Context:
         self._expected_verify_data = self.key_schedule.finished_verify_data(
             self._dec_key
         )
-        buf = Buffer(capacity=64)
+        buf = BufferWriter()
         push_finished(buf, Finished(verify_data=self._expected_verify_data))
-        self.key_schedule.update_hash(buf.data)
+        self.key_schedule.update_hash(bytes(buf))
 
         self._set_state(State.SERVER_EXPECT_FINISHED)
 
     def _server_handle_hello(
         self,
         input_buf: Buffer,
-        initial_buf: Buffer,
-        handshake_buf: Buffer,
+        initial_buf: BufferWriter,
+        handshake_buf: BufferWriter,
     ) -> None:
         peer_hello = pull_client_hello(input_buf)
 
@@ -2605,7 +2608,7 @@ class Context:
 
     def _server_send_hello_retry_request(
         self,
-        output_buf: Buffer,
+        output_buf: BufferWriter,
         *,
         cipher_suite: CipherSuite,
         client_hello: bytes,
@@ -2626,13 +2629,13 @@ class Context:
             selected_group=group,
             supported_version=supported_version,
         )
-        start = output_buf.tell()
+        start = len(output_buf)
         push_server_hello(output_buf, self._hello_retry_request)
 
         digest = hashes.Hash(cipher_suite_hash(cipher_suite))
         digest.update(client_hello)
         self._hello_retry_transcript = hello_retry_transcript(
-            digest.finalize(), output_buf.data_slice(start, output_buf.tell())
+            digest.finalize(), bytes(output_buf[start:])
         )
 
     def _server_handle_certificate(self, input_buf: Buffer) -> None:
@@ -2657,7 +2660,9 @@ class Context:
         self.key_schedule.update_hash(input_buf.data)
         self._server_expect_finished()
 
-    def _server_handle_finished(self, input_buf: Buffer, output_buf: Buffer) -> None:
+    def _server_handle_finished(
+        self, input_buf: Buffer, output_buf: BufferWriter
+    ) -> None:
         finished = pull_finished(input_buf)
 
         # check verify data

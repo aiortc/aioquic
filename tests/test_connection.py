@@ -11,7 +11,7 @@ from unittest import skipIf
 from unittest.mock import patch
 
 from aioquic import tls
-from aioquic.buffer import UINT_VAR_MAX, Buffer, encode_uint_var
+from aioquic.buffer import UINT_VAR_MAX, Buffer, BufferWriter, encode_uint_var
 from aioquic.quic import events
 from aioquic.quic.configuration import SMALLEST_MAX_DATAGRAM_SIZE, QuicConfiguration
 from aioquic.quic.connection import (
@@ -204,16 +204,14 @@ def new_connection_id(
     sequence_number: int,
     retire_prior_to: int = 0,
     connection_id: bytes = bytes(8),
-    capacity: int = 100,
 ) -> Buffer:
-    buf = Buffer(capacity=capacity)
+    buf = BufferWriter()
     buf.push_uint_var(sequence_number)
     buf.push_uint_var(retire_prior_to)
     buf.push_uint_var(len(connection_id))
     buf.push_bytes(connection_id)
     buf.push_bytes(bytes(16))  # stateless reset token
-    buf.seek(0)
-    return buf
+    return Buffer(data=bytes(buf))
 
 
 def only_support_secp256r1(connection: QuicConnection) -> None:
@@ -310,9 +308,9 @@ def disable_x25519mlkem768(connection: QuicConnection) -> None:
 
 
 def encode_transport_parameters(parameters: QuicTransportParameters) -> bytes:
-    buf = Buffer(capacity=512)
+    buf = BufferWriter()
     push_quic_transport_parameters(buf, parameters)
-    return buf.data
+    return bytes(buf)
 
 
 def sequence_numbers(connection_ids: Iterable[QuicConnectionId]) -> list[int]:
@@ -2726,7 +2724,7 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             push_crypto_data = client._push_crypto_data
 
             def push_crypto_data_without_finished() -> None:
-                client._crypto_buffers[tls.Epoch.HANDSHAKE].seek(0)
+                client._crypto_buffers[tls.Epoch.HANDSHAKE].clear()
                 push_crypto_data()
 
             client._push_crypto_data = (  # type: ignore[method-assign]
@@ -4899,7 +4897,7 @@ class QuicConnectionTest(QuicConnectionTestCase):
         client_hellos: list[tls.ClientHello] = []
         real_push_client_hello = tls.push_client_hello
 
-        def push_client_hello(buf: Buffer, hello: tls.ClientHello) -> None:
+        def push_client_hello(buf: BufferWriter, hello: tls.ClientHello) -> None:
             """
             Only send the client's first key share, which is X25519.
             """
@@ -4934,7 +4932,7 @@ class QuicConnectionTest(QuicConnectionTestCase):
             # The client cannot answer a HelloRetryRequest yet, so send its second
             # ClientHello, with the requested key share, directly. It still uses
             # version 1, which the server must accept (RFC 9369 section 4.1).
-            buf = Buffer(capacity=4096)
+            buf = BufferWriter()
             tls.push_client_hello(
                 buf,
                 replace(
@@ -4945,7 +4943,7 @@ class QuicConnectionTest(QuicConnectionTestCase):
                     **second_client_hello_changes,
                 ),
             )
-            client._crypto_streams[tls.Epoch.INITIAL].sender.write(buf.data)
+            client._crypto_streams[tls.Epoch.INITIAL].sender.write(bytes(buf))
             for data, addr in client.datagrams_to_send(now=now):
                 server.receive_datagram(data, CLIENT_ADDR, now=now)
 
@@ -7118,7 +7116,7 @@ class QuicConnectionTest(QuicConnectionTestCase):
 
     def test_handle_new_connection_id_with_retire_prior_to(self) -> None:
         with client_and_server() as (client, server):
-            buf = new_connection_id(sequence_number=8, retire_prior_to=2, capacity=42)
+            buf = new_connection_id(sequence_number=8, retire_prior_to=2)
             client._spin_bit = True
 
             # client receives NEW_CONNECTION_ID

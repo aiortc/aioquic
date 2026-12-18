@@ -15,6 +15,7 @@ from ..buffer import (
     UINT_VAR_MAX_SIZE,
     Buffer,
     BufferReadError,
+    BufferWriter,
     size_uint_var,
 )
 from . import events
@@ -71,7 +72,6 @@ from .stream import (
 
 logger = logging.getLogger("quic")
 
-CRYPTO_BUFFER_SIZE = 16384
 EPOCH_SHORTCUTS = {
     "I": tls.Epoch.INITIAL,
     "H": tls.Epoch.HANDSHAKE,
@@ -403,7 +403,7 @@ class QuicConnection:
         self._connect_called = False
         self._cryptos: dict[tls.Epoch, CryptoPair] = {}
         self._cryptos_initial: dict[int, CryptoPair] = {}
-        self._crypto_buffers: dict[tls.Epoch, Buffer] = {}
+        self._crypto_buffers: dict[tls.Epoch, BufferWriter] = {}
         self._crypto_frame_type: int | None = None
         self._crypto_packet_time = 0.0
         self._crypto_packet_version: int | None = None
@@ -2302,9 +2302,9 @@ class QuicConnection:
         self._cryptos[tls.Epoch.INITIAL] = self._cryptos_initial[self._version]
 
         self._crypto_buffers = {
-            tls.Epoch.INITIAL: Buffer(capacity=CRYPTO_BUFFER_SIZE),
-            tls.Epoch.HANDSHAKE: Buffer(capacity=CRYPTO_BUFFER_SIZE),
-            tls.Epoch.ONE_RTT: Buffer(capacity=CRYPTO_BUFFER_SIZE),
+            tls.Epoch.INITIAL: BufferWriter(),
+            tls.Epoch.HANDSHAKE: BufferWriter(),
+            tls.Epoch.ONE_RTT: BufferWriter(),
         }
         self._crypto_streams = {
             tls.Epoch.INITIAL: QuicStream(),
@@ -3715,8 +3715,8 @@ class QuicConnection:
 
     def _push_crypto_data(self) -> None:
         for epoch, buf in self._crypto_buffers.items():
-            self._crypto_streams[epoch].sender.write(buf.data)
-            buf.seek(0)
+            self._crypto_streams[epoch].sender.write(bytes(buf))
+            buf.clear()
 
     def _send_probe(self) -> None:
         self._probe_pending = True
@@ -4140,9 +4140,9 @@ class QuicConnection:
                 ),
             )
 
-        buf = Buffer(capacity=3 * self._max_datagram_size)
+        buf = BufferWriter()
         push_quic_transport_parameters(buf, quic_transport_parameters)
-        return buf.data
+        return bytes(buf)
 
     def _set_state(self, state: QuicConnectionState) -> None:
         self._logger.debug("%s -> %s", self._state, state)

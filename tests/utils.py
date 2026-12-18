@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, ParamSpec, TypeVar
 from unittest.mock import patch
 
 from aioquic import tls
-from aioquic.buffer import Buffer
+from aioquic.buffer import BufferWriter
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.packet import QuicPacketType
 from aioquic.quic.packet_builder import QuicSentPacket
@@ -398,7 +398,7 @@ def send_first_key_share_only() -> Iterator[None]:
     """
     real_push_client_hello = tls.push_client_hello
 
-    def push_client_hello(buf: Buffer, hello: tls.ClientHello) -> None:
+    def push_client_hello(buf: BufferWriter, hello: tls.ClientHello) -> None:
         # Change the ClientHello in place, so the client knows what it sent.
         hello.key_share = hello.key_share[:1]
         real_push_client_hello(buf, hello)

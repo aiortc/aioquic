@@ -4,7 +4,7 @@ import os
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..buffer import Buffer
+from ..buffer import Buffer, BufferWriter
 from ..tls import pull_opaque, push_opaque
 from .connection import NetworkAddress
 
@@ -31,13 +31,13 @@ class QuicRetryTokenHandler:
         retry_source_connection_id: bytes,
         now: float,
     ) -> bytes:
-        buf = Buffer(capacity=512)
+        buf = BufferWriter()
         push_opaque(buf, 1, encode_address(address))
         push_opaque(buf, 1, original_destination_connection_id)
         push_opaque(buf, 1, retry_source_connection_id)
         buf.push_uint64(int(now * 1000))
         nonce = os.urandom(NONCE_LENGTH)
-        return nonce + self._aead.encrypt(nonce, buf.data, None)
+        return nonce + self._aead.encrypt(nonce, bytes(buf), None)
 
     def validate_token(
         self,

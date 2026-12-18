@@ -11,6 +11,7 @@ from aioquic.buffer import (
     UINT_VAR_MAX_SIZE,
     Buffer,
     BufferReadError,
+    BufferWriter,
     encode_uint_var,
     size_uint_var,
 )
@@ -220,19 +221,19 @@ class StreamCreationError(ProtocolError):
 
 def encode_frame(frame_type: int, frame_data: bytes) -> bytes:
     frame_length = len(frame_data)
-    buf = Buffer(capacity=frame_length + 2 * UINT_VAR_MAX_SIZE)
+    buf = BufferWriter()
     buf.push_uint_var(frame_type)
     buf.push_uint_var(frame_length)
     buf.push_bytes(frame_data)
-    return buf.data
+    return bytes(buf)
 
 
 def encode_settings(settings: dict[int, int]) -> bytes:
-    buf = Buffer(capacity=MAX_SETTINGS_SIZE)
+    buf = BufferWriter()
     for setting, value in settings.items():
         buf.push_uint_var(setting)
         buf.push_uint_var(value)
-    return buf.data
+    return bytes(buf)
 
 
 def is_interim_response(headers: Headers) -> bool:

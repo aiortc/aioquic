@@ -294,9 +294,9 @@ class ParamsTest(TestCase):
         )
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_transport_parameters(buf, params)
-        self.assertEqual(len(buf.data), len(data))
+        writer = BufferWriter()
+        push_quic_transport_parameters(writer, params)
+        self.assertEqual(len(writer), len(data))
 
     def test_params_disable_active_migration(self) -> None:
         data = bytes.fromhex("0c00")
@@ -307,9 +307,9 @@ class ParamsTest(TestCase):
         self.assertEqual(params, QuicTransportParameters(disable_active_migration=True))
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_transport_parameters(buf, params)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        push_quic_transport_parameters(writer, params)
+        self.assertEqual(writer, data)
 
     def test_params_max_ack_delay(self) -> None:
         data = bytes.fromhex("0b010a")
@@ -320,9 +320,9 @@ class ParamsTest(TestCase):
         self.assertEqual(params, QuicTransportParameters(max_ack_delay=10))
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_transport_parameters(buf, params)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        push_quic_transport_parameters(writer, params)
+        self.assertEqual(writer, data)
 
     def test_params_max_ack_delay_length_mismatch(self) -> None:
         buf = Buffer(data=bytes.fromhex("0b020a"))
@@ -353,9 +353,9 @@ class ParamsTest(TestCase):
         )
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_transport_parameters(buf, params)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        push_quic_transport_parameters(writer, params)
+        self.assertEqual(writer, data)
 
     def test_params_reset_stream_at(self) -> None:
         data = bytes.fromhex("1d00")
@@ -366,9 +366,9 @@ class ParamsTest(TestCase):
         self.assertEqual(params, QuicTransportParameters(reset_stream_at=True))
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_transport_parameters(buf, params)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        push_quic_transport_parameters(writer, params)
+        self.assertEqual(writer, data)
 
     def test_params_reset_stream_at_not_empty(self) -> None:
         buf = Buffer(data=bytes.fromhex("1d0100"))
@@ -405,9 +405,9 @@ class ParamsTest(TestCase):
         )
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_transport_parameters(buf, params)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        push_quic_transport_parameters(writer, params)
+        self.assertEqual(writer, data)
 
     def test_params_version_information_available_version_0(self) -> None:
         buf = Buffer(data=bytes.fromhex("11080000000100000000"))
@@ -455,24 +455,23 @@ class ParamsTest(TestCase):
         )
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_preferred_address(buf, preferred_address)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        push_quic_preferred_address(writer, preferred_address)
+        self.assertEqual(writer, data)
 
     def test_preferred_address_invalid_connection_id_length(self) -> None:
         for connection_id_length in [0, 21]:
             with self.subTest(connection_id_length=connection_id_length):
-                buf = Buffer(capacity=64)
+                buf = BufferWriter()
                 buf.push_bytes(bytes(24))
                 buf.push_uint8(connection_id_length)
                 buf.push_bytes(bytes(connection_id_length + 16))
-                buf.seek(0)
                 with self.assertRaisesMessage(
                     ValueError,
                     "Invalid preferred address CID length "
                     f"({connection_id_length} bytes)",
                 ):
-                    pull_quic_preferred_address(buf)
+                    pull_quic_preferred_address(Buffer(data=bytes(buf)))
 
     def test_preferred_address_ipv6_only(self) -> None:
         data = bytes.fromhex(
@@ -494,9 +493,9 @@ class ParamsTest(TestCase):
         )
 
         # serialize
-        buf = Buffer(capacity=len(data))
-        push_quic_preferred_address(buf, preferred_address)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        push_quic_preferred_address(writer, preferred_address)
+        self.assertEqual(writer, data)
 
 
 class FrameTest(TestCase):
