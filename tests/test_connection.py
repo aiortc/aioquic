@@ -4061,6 +4061,76 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
         """
         self._watched_connections = connections
 
+    def test_send_stop_sending_lost_after_discard(self) -> None:
+        """
+        Check a lost STOP_SENDING is not retransmitted once the stream is
+        discarded, as its data was all received (RFC 9000 section 13.3).
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+
+            # Client sends a request.
+            client.send_stream_data(0, b"hello", end_stream=True)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [36])
+            self.assertAlmostEqual(client.get_timer(), 0.625)
+            self.assertSentPackets(client, [0, 0, 2])
+
+            # Server receives the request, sends a response.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            server.send_stream_data(0, b"world", end_stream=True)
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [41])
+            self.assertAlmostEqual(server.get_timer(), 0.6375)
+            self.assertSentPackets(server, [0, 0, 1])
+
+            # Client sends STOP_SENDING, which is lost.
+            client.stop_stream(0, QuicErrorCode.NO_ERROR)
+            self.assertEqual(datagram_sizes(client.datagrams_to_send(now=now)), [30])
+            self.assertAlmostEqual(client.get_timer(), 0.675)
+            self.assertSentPackets(client, [0, 0, 3])
+
+            # Client receives the response, sends ACK and discards the stream.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [32])
+            self.assertAlmostEqual(client.get_timer(), 0.6375)
+            self.assertSentPackets(client, [0, 0, 2])
+            self.assertNotIn(0, client._streams)
+
+            # Server receives ACK, nothing remains in flight.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            self.assertEqual(server.datagrams_to_send(now=now), [])
+            self.assertAlmostEqual(server.get_timer(), 60.5)  # idle timeout
+            self.assertSentPackets(server, [0, 0, 0])
+
+            # Client's PTO fires, it sends a PING rather than STOP_SENDING.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [29])
+            self.assertAlmostEqual(client.get_timer(), 1.1125)
+            self.assertSentPackets(client, [0, 0, 2])
+
+            # Server receives PING, sends ACK.
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [32])
+            self.assertAlmostEqual(server.get_timer(), 60.6875)  # idle timeout
+            self.assertSentPackets(server, [0, 0, 1])
+
+            # Client receives ACK, nothing remains in flight.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            self.assertEqual(client.datagrams_to_send(now=now), [])
+            self.assertAlmostEqual(client.get_timer(), 60.7375)  # idle timeout
+            self.assertSentPackets(client, [0, 0, 0])
+
 
 class QuicConnectionTest(QuicConnectionTestCase):
     def assertCanSendStreamData(
@@ -10204,6 +10274,36 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 StreamStateError, "Cannot send data on unknown peer-initiated stream"
             ):
                 client.send_stream_data(5, b"hello")
+
+    def test_send_stream_data_round_robin(self) -> None:
+        """
+        Check a stream waiting for flow control credit is served before a stream
+        which was idle when it started waiting.
+        """
+        with client_and_server() as (client, server):
+            # Both streams are opened, then are idle.
+            client.send_stream_data(0, b"hello")
+            client.send_stream_data(4, b"hello")
+            roundtrip_until_done(client, server)
+            consume_events(server)
+
+            # There is no connection credit left for stream 0.
+            client._remote_max_data = client._remote_max_data_used
+            client.send_stream_data(0, b"A" * 100)
+            self.assertEqual(drop(client), 0)
+
+            # Stream 4 also gets data, then there is credit for one of them.
+            client.send_stream_data(4, b"B" * 100)
+            client._remote_max_data += 100
+            self.assertEqual(transfer(client, server), 1)
+            self.assertEventsEqual(
+                server,
+                [
+                    events.StreamDataReceived(
+                        data=b"A" * 100, end_stream=False, stream_id=0
+                    )
+                ],
+            )
 
     def test_send_stream_data_skipped_stream(self) -> None:
         with client_and_server() as (client, server):
