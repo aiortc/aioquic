@@ -59,6 +59,7 @@ def ack_eliciting_packet(
     epoch: tls.Epoch = tls.Epoch.ONE_RTT,
     packet_number: int = 0,
     packet_type: QuicPacketType = QuicPacketType.ONE_RTT,
+    sent_bytes: int = 1280,
     sent_time: float,
 ) -> QuicSentPacket:
     """
@@ -66,7 +67,7 @@ def ack_eliciting_packet(
     acknowledgment.
 
     It defaults to 1-RTT, as congestion controllers ignore the packet number
-    space. Its packet number defaults to 0 and its size is 1280 bytes.
+    space. Its packet number defaults to 0 and its size to 1280 bytes.
     """
     return QuicSentPacket(
         epoch=epoch,
@@ -75,7 +76,7 @@ def ack_eliciting_packet(
         is_crypto_packet=False,
         packet_number=packet_number,
         packet_type=packet_type,
-        sent_bytes=1280,
+        sent_bytes=sent_bytes,
         sent_time=sent_time,
     )
 
