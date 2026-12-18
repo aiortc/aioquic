@@ -538,6 +538,48 @@ class QuicPacketRecoveryTest(TestCase):
         self.assertEqual(space.ack_eliciting_in_flight, 0)
         self.assertEqual(len(space.sent_packets), 0)
 
+    def test_on_packet_sent_many_non_ack_eliciting(self) -> None:
+        """
+        Check only the last packets which do not elicit an ACK are tracked.
+        """
+        space = self.ONE_RTT_SPACE
+
+        # Packet 0 is ack-eliciting, the others are not but count as in flight,
+        # as if they were padded.
+        self.recovery.on_packet_sent(
+            packet=ack_eliciting_packet(packet_number=0, sent_time=0.0), space=space
+        )
+        self.assertEqual(self.recovery.bytes_in_flight, 1280)
+        for packet_number in range(1, 601):
+            self.recovery.on_packet_sent(
+                packet=QuicSentPacket(
+                    epoch=tls.Epoch.ONE_RTT,
+                    in_flight=True,
+                    is_ack_eliciting=False,
+                    is_crypto_packet=False,
+                    packet_number=packet_number,
+                    packet_type=QuicPacketType.ONE_RTT,
+                    sent_bytes=10,
+                    sent_time=0.0,
+                ),
+                space=space,
+            )
+        self.assertEqual(list(space.sent_packets), [0, *range(89, 601)])
+        self.assertEqual(space.ack_eliciting_in_flight, 1)
+        self.assertEqual(self.recovery.bytes_in_flight, 1280 + 512 * 10)
+
+        # All the packets are acknowledged, including those no longer tracked.
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(0, 601)]),
+            ack_delay=0.0,
+            now=0.1,
+            space=space,
+        )
+        self.assertEqual(list(space.sent_packets), [])
+        self.assertEqual(space.ack_eliciting_in_flight, 0)
+        self.assertEqual(self.recovery.bytes_in_flight, 0)
+        self.assertTrue(self.recovery._rtt_initialized)
+
     def test_on_packets_lost_persistent_congestion(self) -> None:
         take_rtt_sample(self.recovery, self.INITIAL_SPACE)
 
