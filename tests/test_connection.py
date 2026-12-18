@@ -4323,6 +4323,29 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 ),
             )
 
+    def test_close_reason_phrase_not_utf8(self) -> None:
+        """
+        A reason phrase with a lone surrogate, such as a file name which Python
+        could not decode, is refused and the connection can still be closed.
+        """
+        with client_and_server() as (client, server):
+            with self.assertRaisesMessage(
+                OutOfRangeError, "Reason phrase cannot be encoded as UTF-8"
+            ):
+                client.close(reason_phrase="r\udce9sum\udce9")
+            self.assertIsNone(client._close_event)
+
+            client.close(reason_phrase="r\u00e9sum\u00e9")
+            self.assertEqual(roundtrip(client, server), (1, 0))
+            self.assertEqual(
+                server._close_event,
+                events.ConnectionTerminated(
+                    error_code=QuicErrorCode.NO_ERROR,
+                    frame_type=None,
+                    reason_phrase="r\u00e9sum\u00e9",
+                ),
+            )
+
     def test_close_reason_phrase_too_long(self) -> None:
         """
         A CONNECTION_CLOSE frame cannot be split between packets, so a reason
