@@ -10571,6 +10571,39 @@ class QuicConnectionTest(QuicConnectionTestCase):
                     self.assertEqual(roundtrip(client, server), (1, 0))
                     self.assertEqual(len(space.sent_packets), 0)
 
+    def test_sent_packets_not_acknowledged(self) -> None:
+        """
+        Check a server which only receives data does not track every ACK it sends
+        when the client does not acknowledge any of them.
+        """
+        with client_and_server(
+            client_options={"max_datagram_frame_size": 65536},
+            server_options={"max_datagram_frame_size": 65536},
+        ) as (client, server):
+            space = server._spaces[tls.Epoch.ONE_RTT]
+            self.assertEqual(len(space.sent_packets), 0)
+
+            # Let the client send many packets which are not acknowledged.
+            client._loss._cc.congestion_window = 100000
+
+            # The server sends 529 ACKs and a PING, which the client does not
+            # receive yet.
+            delayed = []
+            for _ in range(530):
+                client.send_datagram_frame(b"hello")
+                self.assertEqual(transfer(client, server), 1)
+                delayed += server.datagrams_to_send(now=time.time())
+            self.assertEqual(len(delayed), 530)
+            self.assertEqual(len(space.sent_packets), 513)
+            self.assertEqual(space.ack_eliciting_in_flight, 1)
+
+            # The client acknowledges all the packets, including those the server
+            # no longer tracks.
+            for data, addr in delayed:
+                client.receive_datagram(data, SERVER_ADDR, now=time.time())
+            self.assertEqual(roundtrip(client, server), (1, 0))
+            self.assertEqual(len(space.sent_packets), 0)
+
     def test_sent_packets_single_ping_in_flight(self) -> None:
         """
         Check a server which only receives data does not send another PING until

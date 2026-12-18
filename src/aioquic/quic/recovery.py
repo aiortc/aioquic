@@ -1,6 +1,7 @@
 import logging
 import math
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -73,6 +74,7 @@ class QuicPacketSpace:
         self.largest_acked_packet = 0
         self.largest_sent_packet = -1
         self.loss_time: float | None = None
+        self.non_ack_eliciting: deque[int] = deque()
         self.sent_packets: dict[int, QuicSentPacket] = {}
 
 
@@ -180,6 +182,7 @@ class QuicPacketRecovery:
         self._cc.on_packets_expired(
             packets=filter(lambda x: x.in_flight, space.sent_packets.values())
         )
+        space.non_ack_eliciting.clear()
         space.sent_packets.clear()
 
         space.ack_at = None
@@ -405,6 +408,18 @@ class QuicPacketRecovery:
 
             if self._quic_logger is not None:
                 self._log_metrics_updated()
+
+        # Only track the last packets which do not elicit an ACK, as the peer may
+        # never acknowledge them. Measuring the RTT requires those sent during the
+        # last round trip. At one ACK per millisecond, 512 packets cover 500 ms.
+        if not packet.is_ack_eliciting:
+            space.non_ack_eliciting.append(packet.packet_number)
+            if len(space.non_ack_eliciting) > 512:
+                old_packet = space.sent_packets.pop(
+                    space.non_ack_eliciting.popleft(), None
+                )
+                if old_packet is not None and old_packet.in_flight:
+                    self._cc.on_packets_expired(packets=[old_packet])
 
     def reschedule_data(self, *, now: float, speed_up_handshake: bool = False) -> None:
         """
