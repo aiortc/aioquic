@@ -1,7 +1,7 @@
 from unittest import skipIf
 
 from aioquic._crypto import AEAD, HeaderProtection
-from aioquic.buffer import Buffer
+from aioquic.buffer import BufferWriter
 from aioquic.quic.crypto import (
     INITIAL_CIPHER_SUITE,
     CryptoContext,
@@ -363,11 +363,11 @@ class CryptoTest(TestCase):
         pair2 = self.create_crypto(is_client=False)
 
         def create_packet(key_phase: int, packet_number: int) -> tuple[bytes, bytes]:
-            buf = Buffer(capacity=100)
+            buf = BufferWriter()
             buf.push_uint8(PACKET_FIXED_BIT | key_phase << 2 | 1)
             buf.push_bytes(bytes.fromhex("8394c8f03e515708"))
             buf.push_uint16(packet_number)
-            return buf.data, b"\x00\x01\x02\x03"
+            return bytes(buf), b"\x00\x01\x02\x03"
 
         def send(
             sender: CryptoPair, receiver: CryptoPair, packet_number: int = 0

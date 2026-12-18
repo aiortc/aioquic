@@ -9,7 +9,7 @@ from unittest import skipIf
 from unittest.mock import patch
 
 from aioquic import tls
-from aioquic.buffer import Buffer, BufferReadError
+from aioquic.buffer import Buffer, BufferReadError, BufferWriter
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.tls import (
     Certificate,
@@ -67,7 +67,7 @@ SERVER_QUIC_TRANSPORT_PARAMETERS = b"server transport parameters"
 
 class BufferTest(TestCase):
     def test_pull_block_truncated(self) -> None:
-        buf = Buffer(capacity=0)
+        buf = Buffer(data=b"")
         with self.assertRaises(BufferReadError):
             with pull_block(buf, 1):
                 pass
@@ -80,11 +80,11 @@ def corrupt_hello_version(data: bytes) -> bytes:
     return data[:4] + b"\xff\xff" + data[6:]
 
 
-def create_buffers() -> dict[tls.Epoch, Buffer]:
+def create_buffers() -> dict[tls.Epoch, BufferWriter]:
     return {
-        tls.Epoch.INITIAL: Buffer(capacity=4096),
-        tls.Epoch.HANDSHAKE: Buffer(capacity=4096),
-        tls.Epoch.ONE_RTT: Buffer(capacity=4096),
+        tls.Epoch.INITIAL: BufferWriter(),
+        tls.Epoch.HANDSHAKE: BufferWriter(),
+        tls.Epoch.ONE_RTT: BufferWriter(),
     }
 
 
@@ -104,8 +104,8 @@ def create_session_ticket() -> SessionTicket:
     )
 
 
-def merge_buffers(buffers: dict[tls.Epoch, Buffer]) -> bytes:
-    return b"".join(x.data for x in buffers.values())
+def merge_buffers(buffers: dict[tls.Epoch, BufferWriter]) -> bytes:
+    return b"".join(buffers.values())
 
 
 def modify_certificate_verify(data: bytes, **changes: Any) -> bytes:
@@ -120,9 +120,9 @@ def modify_certificate_verify(data: bytes, **changes: Any) -> bytes:
     buf = Buffer(data=data)
     buf.seek(start)
     verify = dataclasses.replace(pull_certificate_verify(buf), **changes)
-    output = Buffer(capacity=buf.tell() - start + 64)
+    output = BufferWriter()
     push_certificate_verify(output, verify)
-    return data[:start] + output.data + data[buf.tell() :]
+    return data[:start] + bytes(output) + data[buf.tell() :]
 
 
 def modify_client_hello(data: bytes, **changes: Any) -> bytes:
@@ -131,9 +131,9 @@ def modify_client_hello(data: bytes, **changes: Any) -> bytes:
     """
     buf = Buffer(data=data)
     hello = dataclasses.replace(pull_client_hello(buf), **changes)
-    output = Buffer(capacity=len(data) + 1024)
+    output = BufferWriter()
     push_client_hello(output, hello)
-    return output.data + data[buf.tell() :]
+    return bytes(output) + data[buf.tell() :]
 
 
 def modify_server_hello(data: bytes, **changes: Any) -> bytes:
@@ -142,9 +142,9 @@ def modify_server_hello(data: bytes, **changes: Any) -> bytes:
     """
     buf = Buffer(data=data)
     hello = dataclasses.replace(pull_server_hello(buf), **changes)
-    output = Buffer(capacity=len(data) + 64)
+    output = BufferWriter()
     push_server_hello(output, hello)
-    return output.data + data[buf.tell() :]
+    return bytes(output) + data[buf.tell() :]
 
 
 def rename_client_hello_extension(data: bytes, extension_type: int) -> bytes:
@@ -166,9 +166,9 @@ def rename_client_hello_extension(data: bytes, extension_type: int) -> bytes:
     raise ValueError(f"ClientHello has no extension {extension_type}")
 
 
-def reset_buffers(buffers: dict[tls.Epoch, Buffer]) -> None:
+def reset_buffers(buffers: dict[tls.Epoch, BufferWriter]) -> None:
     for k in buffers.keys():
-        buffers[k].seek(0)
+        buffers[k].clear()
 
 
 class ContextTest(TestCase):
@@ -339,14 +339,14 @@ class ContextTest(TestCase):
             client.handle_message(b"\x00\x00\x00\x00", create_buffers())
 
     def test_client_bad_hello_buffer_read_error(self) -> None:
-        buf = Buffer(capacity=100)
+        buf = BufferWriter()
         buf.push_uint8(tls.HandshakeType.SERVER_HELLO)
         with tls.push_block(buf, 3):
             pass
 
         self.handshake_with_client_input_corruption(
             # Receive a malformed ServerHello
-            lambda x: buf.data,
+            lambda x: bytes(buf),
             tls.AlertDecodeError("Could not parse TLS message"),
         )
 
@@ -696,11 +696,11 @@ class ContextTest(TestCase):
 
     def test_client_empty_certificate(self) -> None:
         def encode_certificate(certificates: list[tuple[bytes, bytes]]) -> bytes:
-            buf = Buffer(capacity=4096)
+            buf = BufferWriter()
             push_certificate(
                 buf, Certificate(request_context=b"", certificates=certificates)
             )
-            return buf.data
+            return bytes(buf)
 
         configuration = QuicConfiguration(is_client=False)
         load_cert_chain(configuration, SERVER_CERTFILE, SERVER_KEYFILE)
@@ -1831,7 +1831,7 @@ class ContextTest(TestCase):
         server.handle_message(merge_buffers(client_buf), server_buf)
         self.assertEqual(server.state, State.SERVER_EXPECT_CLIENT_HELLO)
         hello_retry_request = pull_server_hello(
-            Buffer(data=server_buf[tls.Epoch.INITIAL].data)
+            Buffer(data=bytes(server_buf[tls.Epoch.INITIAL]))
         )
         self.assertEqual(hello_retry_request.selected_group, tls.Group.X25519MLKEM768)
 
@@ -1930,7 +1930,7 @@ class ContextTest(TestCase):
         server_buf = create_buffers()
         server.handle_message(server_input, server_buf)
         server_hello = pull_server_hello(
-            Buffer(data=server_buf[tls.Epoch.INITIAL].data)
+            Buffer(data=bytes(server_buf[tls.Epoch.INITIAL]))
         )
         self.assertEqual(server_hello.key_share[0], tls.Group.SECP384R1)
 
@@ -1978,7 +1978,7 @@ class ContextTest(TestCase):
         server.handle_message(merge_buffers(client_buf), server_buf)
         self.assertEqual(server.state, State.SERVER_EXPECT_FINISHED)
         server_hello = pull_server_hello(
-            Buffer(data=server_buf[tls.Epoch.INITIAL].data)
+            Buffer(data=bytes(server_buf[tls.Epoch.INITIAL]))
         )
         self.assertEqual(server_hello.key_share[0], tls.Group.X25519MLKEM768)
 
@@ -2001,7 +2001,7 @@ class ContextTest(TestCase):
         server.handle_message(merge_buffers(client_buf), server_buf)
         self.assertEqual(server.state, State.SERVER_EXPECT_FINISHED)
         server_hello = pull_server_hello(
-            Buffer(data=server_buf[tls.Epoch.INITIAL].data)
+            Buffer(data=bytes(server_buf[tls.Epoch.INITIAL]))
         )
         self.assertEqual(server_hello.key_share[0], tls.Group.X25519)
 
@@ -2155,11 +2155,11 @@ class ContextTest(TestCase):
         self._handshake(client, server)
 
         # Handle a session ticket with the largest lifetime.
-        buf = Buffer(capacity=128)
+        buf = BufferWriter()
         push_new_session_ticket(
             buf, NewSessionTicket(ticket_lifetime=0xFFFFFFFF, ticket=b"ticket")
         )
-        client.handle_message(buf.data, create_buffers())
+        client.handle_message(bytes(buf), create_buffers())
 
         self.assertEqual(len(client_tickets), 1)
         self.assertEqual(
@@ -2460,13 +2460,13 @@ class TlsTest(TestCase):
             selected_group=tls.Group.SECP256R1,
             supported_version=tls.TLS_VERSION_1_3,
         )
-        buf = Buffer(capacity=256)
+        buf = BufferWriter()
         push_server_hello(buf, hello)
-        self.assertEqual(pull_server_hello(Buffer(data=buf.data)), hello)
+        self.assertEqual(pull_server_hello(Buffer(data=bytes(buf))), hello)
 
         # The cookie must not be empty.
         with self.assertRaisesMessage(tls.AlertDecodeError, "cookie is empty"):
-            pull_server_hello(Buffer(data=modify_server_hello(buf.data, cookie=b"")))
+            pull_server_hello(Buffer(data=modify_server_hello(bytes(buf), cookie=b"")))
 
     def test_pull_block_incomplete_read(self) -> None:
         """
@@ -2485,18 +2485,18 @@ class TlsTest(TestCase):
             signature_algorithms=[tls.SignatureAlgorithm.RSA_PSS_RSAE_SHA256],
             other_extensions=[(0xFAFA, b"grease")],
         )
-        buf = Buffer(capacity=1024)
+        buf = BufferWriter()
         push_certificate_request(buf, certificate_request)
 
         self.assertEqual(
-            pull_certificate_request(Buffer(data=buf.data)), certificate_request
+            pull_certificate_request(Buffer(data=bytes(buf))), certificate_request
         )
 
     def test_pull_client_hello_with_psk_and_other_extension(self) -> None:
-        buf = Buffer(capacity=1000)
+        buf = BufferWriter()
 
         # Prepare PSK.
-        psk_buf = Buffer(capacity=100)
+        psk_buf = BufferWriter()
         tls.push_offered_psks(
             psk_buf,
             tls.OfferedPsks(
@@ -2519,7 +2519,7 @@ class TlsTest(TestCase):
             other_extensions=[
                 (
                     tls.ExtensionType.PRE_SHARED_KEY,
-                    psk_buf.data,
+                    bytes(psk_buf),
                 ),
                 (
                     tls.ExtensionType.QUIC_TRANSPORT_PARAMETERS,
@@ -2530,15 +2530,14 @@ class TlsTest(TestCase):
         push_client_hello(buf, hello)
 
         # Try reading it back.
-        buf.seek(0)
         with self.assertRaisesMessage(
             tls.AlertIllegalParameter,
             "ClientHello has a pre_shared_key which is not the last extension",
         ):
-            pull_client_hello(buf)
+            pull_client_hello(Buffer(data=bytes(buf)))
 
     def test_pull_client_hello_with_unexpected_version(self) -> None:
-        buf = Buffer(capacity=1024)
+        buf = BufferWriter()
         push_client_hello(
             buf,
             ClientHello(
@@ -2556,10 +2555,10 @@ class TlsTest(TestCase):
         with self.assertRaisesMessage(
             tls.AlertProtocolVersion, "ClientHello version is not 1.2"
         ):
-            pull_client_hello(Buffer(data=corrupt_hello_version(buf.data)))
+            pull_client_hello(Buffer(data=corrupt_hello_version(bytes(buf))))
 
     def test_pull_server_hello_with_unexpected_version(self) -> None:
-        buf = Buffer(capacity=1024)
+        buf = BufferWriter()
         push_server_hello(
             buf,
             ServerHello(
@@ -2574,7 +2573,7 @@ class TlsTest(TestCase):
         with self.assertRaisesMessage(
             tls.AlertProtocolVersion, "ServerHello version is not 1.2"
         ):
-            pull_server_hello(Buffer(data=corrupt_hello_version(buf.data)))
+            pull_server_hello(Buffer(data=corrupt_hello_version(bytes(buf))))
 
     def test_pull_new_session_ticket_with_unknown_extension(self) -> None:
         new_session_ticket = NewSessionTicket(
@@ -2585,11 +2584,11 @@ class TlsTest(TestCase):
             max_early_data_size=0xFFFFFFFF,
             other_extensions=[(0xFAFA, b"grease")],
         )
-        buf = Buffer(capacity=1024)
+        buf = BufferWriter()
         push_new_session_ticket(buf, new_session_ticket)
 
         self.assertEqual(
-            pull_new_session_ticket(Buffer(data=buf.data)), new_session_ticket
+            pull_new_session_ticket(Buffer(data=bytes(buf))), new_session_ticket
         )
 
     def test_pull_encrypted_extensions_with_invalid_alpn(self) -> None:
@@ -2613,21 +2612,23 @@ class TlsTest(TestCase):
         # The leftover data could be read as an empty GREASE extension.
         trailing_data = b"\xfa\xfa\x00\x00"
 
-        def assertTrailingData(pull: Callable[[Buffer], Any], buf: Buffer) -> None:
+        def assertTrailingData(
+            pull: Callable[[Buffer], Any], buf: BufferWriter
+        ) -> None:
             with self.assertRaisesMessage(
                 tls.AlertDecodeError, "extra bytes at the end of a block"
             ):
-                pull(Buffer(data=buf.data))
+                pull(Buffer(data=bytes(buf)))
 
         with self.subTest("CertificateRequest"):
             # push_certificate_request() always writes signature_algorithms, so
             # write a single one by hand, with an empty list and the leftover data.
-            buf = Buffer(capacity=1024)
+            buf = BufferWriter()
             buf.push_bytes(bytes.fromhex("0d00000d00000a000d00060000") + trailing_data)
             assertTrailingData(pull_certificate_request, buf)
 
         with self.subTest("ClientHello"):
-            buf = Buffer(capacity=1024)
+            buf = BufferWriter()
             push_client_hello(
                 buf,
                 ClientHello(
@@ -2645,7 +2646,7 @@ class TlsTest(TestCase):
             assertTrailingData(pull_client_hello, buf)
 
         with self.subTest("EncryptedExtensions"):
-            buf = Buffer(capacity=1024)
+            buf = BufferWriter()
             push_encrypted_extensions(
                 buf,
                 EncryptedExtensions(
@@ -2655,7 +2656,7 @@ class TlsTest(TestCase):
             assertTrailingData(pull_encrypted_extensions, buf)
 
         with self.subTest("NewSessionTicket"):
-            buf = Buffer(capacity=1024)
+            buf = BufferWriter()
             push_new_session_ticket(
                 buf,
                 NewSessionTicket(
@@ -2671,7 +2672,7 @@ class TlsTest(TestCase):
             assertTrailingData(pull_new_session_ticket, buf)
 
         with self.subTest("ServerHello"):
-            buf = Buffer(capacity=1024)
+            buf = BufferWriter()
             push_server_hello(
                 buf,
                 ServerHello(
@@ -2717,9 +2718,9 @@ class TlsTest(TestCase):
             pull_server_name(buf)
 
     def test_push_server_name(self) -> None:
-        buf = Buffer(128)
+        buf = BufferWriter()
         push_server_name(buf, "www.example.com")
-        self.assertEqual(buf.data, b"\x00\x12\x00\x00\x0fwww.example.com")
+        self.assertEqual(buf, b"\x00\x12\x00\x00\x0fwww.example.com")
 
 
 class VerifyCertificateTest(TestCase):

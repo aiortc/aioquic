@@ -1,7 +1,6 @@
 from aioquic.buffer import (
     Buffer,
     BufferReadError,
-    BufferWriteError,
     BufferWriter,
     encode_uint_var,
     size_uint_var,
@@ -11,12 +10,8 @@ from .utils import TestCase
 
 
 class BufferTest(TestCase):
-    def test_capacity_negative(self) -> None:
-        with self.assertRaisesMessage(ValueError, "negative count"):
-            Buffer(capacity=-1)
-
     def test_capacity_zero(self) -> None:
-        buf = Buffer(capacity=0)
+        buf = Buffer(data=b"")
         self.assertEqual(buf.capacity, 0)
         self.assertEqual(buf.data, b"")
         self.assertTrue(buf.eof())
@@ -43,7 +38,7 @@ class BufferTest(TestCase):
             buf.pull_bytes(-1)
 
     def test_pull_bytes_truncated(self) -> None:
-        buf = Buffer(capacity=0)
+        buf = Buffer(data=b"")
         with self.assertRaises(BufferReadError):
             buf.pull_bytes(2)
         self.assertEqual(buf.tell(), 0)
@@ -58,7 +53,7 @@ class BufferTest(TestCase):
         self.assertEqual(buf.tell(), 1)
 
     def test_pull_uint8_truncated(self) -> None:
-        buf = Buffer(capacity=0)
+        buf = Buffer(data=b"")
         with self.assertRaises(BufferReadError):
             buf.pull_uint8()
         self.assertEqual(buf.tell(), 0)
@@ -69,7 +64,7 @@ class BufferTest(TestCase):
         self.assertEqual(buf.tell(), 2)
 
     def test_pull_uint16_truncated(self) -> None:
-        buf = Buffer(capacity=1)
+        buf = Buffer(data=bytes(1))
         with self.assertRaises(BufferReadError):
             buf.pull_uint16()
         self.assertEqual(buf.tell(), 0)
@@ -80,7 +75,7 @@ class BufferTest(TestCase):
         self.assertEqual(buf.tell(), 4)
 
     def test_pull_uint32_truncated(self) -> None:
-        buf = Buffer(capacity=3)
+        buf = Buffer(data=bytes(3))
         with self.assertRaises(BufferReadError):
             buf.pull_uint32()
         self.assertEqual(buf.tell(), 0)
@@ -91,75 +86,9 @@ class BufferTest(TestCase):
         self.assertEqual(buf.tell(), 8)
 
     def test_pull_uint64_truncated(self) -> None:
-        buf = Buffer(capacity=7)
+        buf = Buffer(data=bytes(7))
         with self.assertRaises(BufferReadError):
             buf.pull_uint64()
-        self.assertEqual(buf.tell(), 0)
-
-    def test_push_bytes(self) -> None:
-        buf = Buffer(capacity=3)
-        buf.push_bytes(b"\x08\x07\x06")
-        self.assertEqual(buf.data, b"\x08\x07\x06")
-        self.assertEqual(buf.tell(), 3)
-
-    def test_push_bytes_truncated(self) -> None:
-        buf = Buffer(capacity=3)
-        with self.assertRaises(BufferWriteError):
-            buf.push_bytes(b"\x08\x07\x06\x05")
-        self.assertEqual(buf.tell(), 0)
-
-    def test_push_bytes_zero(self) -> None:
-        buf = Buffer(capacity=3)
-        buf.push_bytes(b"")
-        self.assertEqual(buf.data, b"")
-        self.assertEqual(buf.tell(), 0)
-
-    def test_push_uint8(self) -> None:
-        buf = Buffer(capacity=1)
-        buf.push_uint8(0x08)
-        self.assertEqual(buf.data, b"\x08")
-        self.assertEqual(buf.tell(), 1)
-
-    def test_push_uint8_truncated(self) -> None:
-        buf = Buffer(capacity=0)
-        with self.assertRaises(BufferWriteError):
-            buf.push_uint8(0x08)
-        self.assertEqual(buf.tell(), 0)
-
-    def test_push_uint16(self) -> None:
-        buf = Buffer(capacity=2)
-        buf.push_uint16(0x0807)
-        self.assertEqual(buf.data, b"\x08\x07")
-        self.assertEqual(buf.tell(), 2)
-
-    def test_push_uint16_truncated(self) -> None:
-        buf = Buffer(capacity=1)
-        with self.assertRaises(BufferWriteError):
-            buf.push_uint16(0x0807)
-        self.assertEqual(buf.tell(), 0)
-
-    def test_push_uint32(self) -> None:
-        buf = Buffer(capacity=4)
-        buf.push_uint32(0x08070605)
-        self.assertEqual(buf.data, b"\x08\x07\x06\x05")
-        self.assertEqual(buf.tell(), 4)
-
-    def test_push_uint32_truncated(self) -> None:
-        buf = Buffer(capacity=3)
-        with self.assertRaises(BufferWriteError):
-            buf.push_uint32(0x08070605)
-        self.assertEqual(buf.tell(), 0)
-
-    def test_push_uint64(self) -> None:
-        buf = Buffer(capacity=8)
-        buf.push_uint64(0x0807060504030201)
-        self.assertEqual(buf.data, b"\x08\x07\x06\x05\x04\x03\x02\x01")
-        self.assertEqual(buf.tell(), 8)
-
-    def test_push_uint64_truncated(self) -> None:
-        buf = Buffer(capacity=7)
-        with self.assertRaises(BufferWriteError):
-            buf.push_uint64(0x0807060504030201)
         self.assertEqual(buf.tell(), 0)
 
     def test_seek(self) -> None:
@@ -235,9 +164,9 @@ class UintVarTest(TestCase):
         self.assertEqual(buf.pull_uint_var(), value)
         self.assertEqual(buf.tell(), len(data))
 
-        buf = Buffer(capacity=8)
-        buf.push_uint_var(value)
-        self.assertEqual(buf.data, data)
+        writer = BufferWriter()
+        writer.push_uint_var(value)
+        self.assertEqual(writer, data)
 
         self.assertEqual(encode_uint_var(value), data)
 
@@ -267,7 +196,7 @@ class UintVarTest(TestCase):
             encode_uint_var(4611686018427387904)
 
     def test_pull_uint_var_truncated(self) -> None:
-        buf = Buffer(capacity=0)
+        buf = Buffer(data=b"")
         with self.assertRaises(BufferReadError):
             buf.pull_uint_var()
 
@@ -276,7 +205,7 @@ class UintVarTest(TestCase):
             buf.pull_uint_var()
 
     def test_push_uint_var_too_big(self) -> None:
-        buf = Buffer(capacity=8)
+        buf = BufferWriter()
         with self.assertRaisesMessage(
             ValueError, "Integer is too big for a variable-length integer"
         ):

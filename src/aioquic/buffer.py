@@ -14,13 +14,14 @@ class BufferWriteError(ValueError):
 
 
 class Buffer:
+    """
+    Data from which values are pulled.
+    """
+
     __slots__ = ("_data", "_capacity", "_pos")
 
-    def __init__(self, capacity: int | None = 0, data: bytes | None = None) -> None:
-        if data is not None:
-            self._data = bytearray(data)
-        else:
-            self._data = bytearray(capacity)
+    def __init__(self, *, data: bytes) -> None:
+        self._data = bytes(data)
         self._capacity = len(self._data)
         self._pos = 0
 
@@ -30,12 +31,12 @@ class Buffer:
 
     @property
     def data(self) -> bytes:
-        return bytes(self._data[: self._pos])
+        return self._data[: self._pos]
 
     def data_slice(self, start: int, end: int) -> bytes:
         if start < 0 or end > self._capacity or end < start:
             raise BufferReadError("Read out of bounds")
-        return bytes(self._data[start:end])
+        return self._data[start:end]
 
     def eof(self) -> bool:
         return self._pos == self._capacity
@@ -55,7 +56,7 @@ class Buffer:
         end = self._pos + length
         if length < 0 or end > self._capacity:
             raise BufferReadError("Read out of bounds")
-        value = bytes(self._data[self._pos : end])
+        value = self._data[self._pos : end]
         self._pos = end
         return value
 
@@ -112,55 +113,6 @@ class Buffer:
             return self._pull(_uint32) & 0x3FFFFFFF
         else:
             return self._pull(_uint64) & 0x3FFFFFFFFFFFFFFF
-
-    def push_bytes(self, value: bytes) -> None:
-        """
-        Push bytes.
-        """
-        end = self._pos + len(value)
-        if end > self._capacity:
-            raise BufferWriteError("Write out of bounds")
-        self._data[self._pos : end] = value
-        self._pos = end
-
-    def push_uint8(self, value: int) -> None:
-        """
-        Push an 8-bit unsigned integer.
-        """
-        if self._pos >= self._capacity:
-            raise BufferWriteError("Write out of bounds")
-        self._data[self._pos] = value
-        self._pos += 1
-
-    def _push(self, fmt: struct.Struct, value: int) -> None:
-        if self._pos + fmt.size > self._capacity:
-            raise BufferWriteError("Write out of bounds")
-        fmt.pack_into(self._data, self._pos, value)
-        self._pos += fmt.size
-
-    def push_uint16(self, value: int) -> None:
-        """
-        Push a 16-bit unsigned integer.
-        """
-        self._push(_uint16, value)
-
-    def push_uint32(self, value: int) -> None:
-        """
-        Push a 32-bit unsigned integer.
-        """
-        self._push(_uint32, value)
-
-    def push_uint64(self, value: int) -> None:
-        """
-        Push a 64-bit unsigned integer.
-        """
-        self._push(_uint64, value)
-
-    def push_uint_var(self, value: int) -> None:
-        """
-        Push a QUIC variable-length unsigned integer.
-        """
-        self.push_bytes(encode_uint_var(value))
 
 
 class BufferWriter(bytearray):
