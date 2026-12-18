@@ -4504,8 +4504,14 @@ class QuicConnection:
                 )
             )
 
-        # check if we need to trigger an ACK-of-ACK
-        if ranges > 1 and builder.packet_number % 8 == 0:
+        # Packets which only contain an ACK frame do not cause the peer to send an
+        # ACK. Occasionally add a PING to elicit one (RFC 9000 section 13.2.4):
+        # - If there are several ACK ranges, so that old ones can be dropped.
+        # - If many sent packets are tracked, so that they can be forgotten. One
+        #   PING in flight is enough.
+        if (ranges > 1 and builder.packet_number % 8 == 0) or (
+            space.ack_eliciting_in_flight == 0 and len(space.sent_packets) >= 20
+        ):
             self._write_ping_frame(builder, comment="ACK-of-ACK trigger")
 
     def _write_connection_close_frame(

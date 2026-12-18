@@ -10347,6 +10347,59 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 client.send_stream_data(0, b"hello")
             self.assertEqual(client.get_next_available_stream_id(), 12)
 
+    def test_sent_packets_are_bounded(self) -> None:
+        """
+        Check a server which only receives data occasionally sends a PING, so that
+        it does not have to track every ACK it sends (RFC 9000 section 13.2.4).
+        """
+        with client_and_server(
+            client_options={"max_datagram_frame_size": 65536},
+            server_options={"max_datagram_frame_size": 65536},
+        ) as (client, server):
+            space = server._spaces[tls.Epoch.ONE_RTT]
+            self.assertEqual(len(space.sent_packets), 0)
+
+            # The client acknowledges every 21st packet, as it contains a PING.
+            for i in range(1, 211):
+                client.send_datagram_frame(b"hello")
+                self.assertEqual(roundtrip(client, server), (1, 1))
+                self.assertEqual(len(space.sent_packets), i % 21 or 21)
+                self.assertEqual(space.ack_eliciting_in_flight, int(i % 21 == 0))
+
+                # The client's ACK reaches the server.
+                if i % 21 == 0:
+                    self.assertEqual(roundtrip(client, server), (1, 0))
+                    self.assertEqual(len(space.sent_packets), 0)
+
+    def test_sent_packets_single_ping_in_flight(self) -> None:
+        """
+        Check a server which only receives data does not send another PING until
+        the previous one is acknowledged, as it must not make all its ACKs
+        ack-eliciting (RFC 9000 section 13.2.1).
+        """
+        with client_and_server(
+            client_options={"max_datagram_frame_size": 65536},
+            server_options={"max_datagram_frame_size": 65536},
+        ) as (client, server):
+            space = server._spaces[tls.Epoch.ONE_RTT]
+            self.assertEqual(len(space.sent_packets), 0)
+
+            # The server's packets are delayed, only one of them contains a PING.
+            delayed = []
+            for _ in range(50):
+                client.send_datagram_frame(b"hello")
+                self.assertEqual(transfer(client, server), 1)
+                delayed += server.datagrams_to_send(now=time.time())
+            self.assertEqual(len(delayed), 50)
+            self.assertEqual(len(space.sent_packets), 50)
+            self.assertEqual(space.ack_eliciting_in_flight, 1)
+
+            # The client receives the packets and acknowledges them.
+            for data, addr in delayed:
+                client.receive_datagram(data, SERVER_ADDR, now=time.time())
+            self.assertEqual(roundtrip(client, server), (1, 0))
+            self.assertEqual(len(space.sent_packets), 0)
+
     def test_stream_direction(self) -> None:
         with client_and_server() as (client, server):
             for off in [0, 4, 8]:
