@@ -419,6 +419,23 @@ class QuicPacketRecoveryTest(TestCase):
         )
         self.assertEqual(self.recovery._pto_count, 0)
 
+    def test_on_early_data_rejected(self) -> None:
+        deliveries = send_watched_packets(
+            self.recovery, self.ONE_RTT_SPACE, {0: 1.0, 1: 1.0}
+        )
+        congestion_window = self.recovery.congestion_window
+
+        # The packets are no longer in flight and their data is sent again, but the
+        # congestion window is not reduced.
+        self.recovery.on_early_data_rejected(now=2.0, space=self.ONE_RTT_SPACE)
+        self.assertEqual(
+            deliveries, [(QuicDeliveryState.LOST, 0), (QuicDeliveryState.LOST, 1)]
+        )
+        self.assertEqual(self.recovery.bytes_in_flight, 0)
+        self.assertEqual(self.recovery.congestion_window, congestion_window)
+        self.assertEqual(self.ONE_RTT_SPACE.ack_eliciting_in_flight, 0)
+        self.assertEqual(self.ONE_RTT_SPACE.sent_packets, {})
+
     def test_on_loss_detection_timeout_retransmits_oldest_packet(self) -> None:
         self.recovery.handshake_confirmed = True
         deliveries = send_watched_packets(
