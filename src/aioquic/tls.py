@@ -1437,7 +1437,7 @@ def push_message(
 # callback types
 
 
-@dataclass
+@dataclass(kw_only=True)
 class SessionTicket:
     """
     A TLS session ticket for session resumption.
@@ -1451,6 +1451,7 @@ class SessionTicket:
     server_name: str
     ticket: bytes
 
+    alpn_protocol: str | None = None
     max_early_data_size: int | None = None
     other_extensions: list[tuple[int, bytes]] = field(default_factory=list)
 
@@ -1749,6 +1750,7 @@ class Context:
         timestamp = utcnow()
         return SessionTicket(
             age_add=new_session_ticket.ticket_age_add,
+            alpn_protocol=self.alpn_negotiated,
             cipher_suite=self.key_schedule.cipher_suite,
             max_early_data_size=new_session_ticket.max_early_data_size,
             not_valid_after=timestamp + datetime.timedelta(seconds=lifetime),
