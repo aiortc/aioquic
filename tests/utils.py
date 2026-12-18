@@ -57,6 +57,7 @@ class TestCase(unittest.TestCase):
 def ack_eliciting_packet(
     *,
     epoch: tls.Epoch = tls.Epoch.ONE_RTT,
+    is_mtu_probe: bool = False,
     packet_number: int = 0,
     packet_type: QuicPacketType = QuicPacketType.ONE_RTT,
     sent_bytes: int = 1280,
@@ -74,6 +75,7 @@ def ack_eliciting_packet(
         in_flight=True,
         is_ack_eliciting=True,
         is_crypto_packet=False,
+        is_mtu_probe=is_mtu_probe,
         packet_number=packet_number,
         packet_type=packet_type,
         sent_bytes=sent_bytes,

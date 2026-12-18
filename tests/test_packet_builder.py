@@ -836,6 +836,26 @@ class QuicPacketBuilderTest(TestCase):
         # check builder
         self.assertEqual(builder.packet_number, 2)
 
+    def test_short_header_mtu_probe(self) -> None:
+        """
+        An MTU probe is padded to the size being probed.
+        """
+        builder = QuicPacketBuilder(
+            host_cid=bytes(8),
+            is_client=True,
+            is_mtu_probe=True,
+            max_datagram_size=1452,
+            peer_cid=bytes(8),
+            version=QuicProtocolVersion.VERSION_1,
+        )
+        builder.start_packet(QuicPacketType.ONE_RTT, create_crypto())
+        builder.start_frame(QuicFrameType.PING)
+        datagrams, packets = builder.flush()
+        self.assertEqual(datagram_sizes(datagrams), [1452])
+        self.assertEqual(len(packets), 1)
+        self.assertTrue(packets[0].is_mtu_probe)
+        self.assertEqual(packets[0].sent_bytes, 1452)
+
     def test_short_header_path_challenge(self) -> None:
         """
         Datagrams containing a PATH_CHALLENGE are padded, but not the next one.

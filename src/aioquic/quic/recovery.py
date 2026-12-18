@@ -9,6 +9,7 @@ from .congestion import cubic, reno  # noqa
 from .congestion.base import K_GRANULARITY, create_congestion_control
 from .logger import QuicLoggerTrace
 from .packet_builder import QuicDeliveryState, QuicSentPacket
+from .path_mtu import QuicPathMtuDiscovery
 from .rangeset import RangeSet
 
 # loss detection
@@ -149,6 +150,7 @@ class QuicPacketRecovery:
     ) -> None:
         self.handshake_confirmed = False
         self.max_ack_delay = 0.025
+        self.path_mtu_discovery: QuicPathMtuDiscovery | None = None
         self.peer_completed_address_validation = peer_completed_address_validation
         self.spaces: list[QuicPacketSpace] = []
 
@@ -294,12 +296,17 @@ class QuicPacketRecovery:
                     space.ack_eliciting_in_flight -= 1
                 if packet.in_flight:
                     self._cc.on_packet_acked(packet=packet, now=now)
+                if self.path_mtu_discovery is not None:
+                    self.path_mtu_discovery.on_packet_acked(packet=packet)
                 largest_newly_acked = packet_number
                 largest_sent_time = packet.sent_time
 
                 # trigger callbacks
                 for handler, args in packet.delivery_handlers:
                     handler(QuicDeliveryState.ACKED, *args)
+
+        if self.path_mtu_discovery is not None:
+            self.path_mtu_discovery.on_ack_received(ack_rangeset=ack_rangeset, now=now)
 
         # nothing to do if there are no newly acked packets
         if largest_newly_acked is None:
@@ -393,11 +400,15 @@ class QuicPacketRecovery:
             self._detect_loss(now=now, space=loss_space)
         else:
             self._pto_count += 1
+            if self.path_mtu_discovery is not None:
+                self.path_mtu_discovery.on_pto(count=self._pto_count, now=now)
             self.reschedule_data(now=now)
 
     def on_packet_sent(self, *, packet: QuicSentPacket, space: QuicPacketSpace) -> None:
         space.sent_packets[packet.packet_number] = packet
         space.largest_sent_packet = packet.packet_number
+        if packet.is_mtu_probe:
+            self.path_mtu_discovery.on_probe_sent(packet=packet)
 
         if packet.is_ack_eliciting:
             space.ack_eliciting_in_flight += 1
@@ -436,7 +447,8 @@ class QuicPacketRecovery:
         rather than a bare PING (RFC 9002 section 6.2.4), the oldest ack-eliciting
         packet is retransmitted, unless `speed_up_handshake` is set, as speeding
         up handshake completion only involves CRYPTO data (RFC 9002 section
-        6.2.3).
+        6.2.3). An MTU probe is left alone: it has no data to retransmit, and its
+        loss must be an actual one to say something about the path.
 
         The packets are declared lost, although RFC 9002 section 6.2 says a PTO
         must not mark packets as lost, because delivery handlers expect a packet
@@ -472,7 +484,7 @@ class QuicPacketRecovery:
                 if space.is_application_data and not self.handshake_confirmed:
                     continue
                 for packet in space.sent_packets.values():
-                    if packet.is_ack_eliciting:
+                    if packet.is_ack_eliciting and not packet.is_mtu_probe:
                         if oldest is None or packet.sent_time < oldest[0].sent_time:
                             oldest = (packet, space)
                         break
@@ -487,6 +499,8 @@ class QuicPacketRecovery:
                 self._on_packets_lost(
                     congestion_event=False, now=now, packets=[packet], space=space
                 )
+                if self.path_mtu_discovery is not None:
+                    self.path_mtu_discovery.on_packet_rescheduled(packet=packet)
 
         # Ensure an ACK-eliciting packet is sent.
         self._send_probe()
@@ -529,6 +543,8 @@ class QuicPacketRecovery:
             persistent_congestion=self._in_persistent_congestion(packets=lost_packets),
             space=space,
         )
+        if self.path_mtu_discovery is not None:
+            self.path_mtu_discovery.on_packets_lost(now=now, packets=lost_packets)
 
     def _get_loss_space(self) -> QuicPacketSpace | None:
         loss_space = None
@@ -565,9 +581,11 @@ class QuicPacketRecovery:
                 start_time = None
             previous_packet_number = packet.packet_number
 
-            # Only ack-eliciting packets sent after the first RTT sample count.
+            # Only ack-eliciting packets sent after the first RTT sample count. The
+            # size of MTU probes may be why they were lost.
             if (
                 packet.is_ack_eliciting
+                and not packet.is_mtu_probe
                 and packet.sent_time > self._rtt_first_sample_time
             ):
                 if start_time is None:
@@ -606,14 +624,20 @@ class QuicPacketRecovery:
         If `congestion_event` is True, the loss is reported to the congestion
         controller, which may reduce its window, and `persistent_congestion` makes
         it collapse the window. If it is False, the packets are only removed from
-        bytes in flight, as when a PTO retransmits data which may not be lost.
+        bytes in flight, as when a PTO retransmits data which may not be lost. The
+        same goes for MTU probes, whose loss is not a reliable indication of
+        congestion (RFC 9000 section 14.4).
         """
+        expired_packets_cc = []
         lost_packets_cc = []
         for packet in packets:
             del space.sent_packets[packet.packet_number]
 
             if packet.in_flight:
-                lost_packets_cc.append(packet)
+                if congestion_event and not packet.is_mtu_probe:
+                    lost_packets_cc.append(packet)
+                else:
+                    expired_packets_cc.append(packet)
 
             if packet.is_ack_eliciting:
                 space.ack_eliciting_in_flight -= 1
@@ -637,9 +661,9 @@ class QuicPacketRecovery:
                 handler(QuicDeliveryState.LOST, *args)
 
         # inform congestion controller
-        if lost_packets_cc and not congestion_event:
-            self._cc.on_packets_expired(packets=lost_packets_cc)
-        elif lost_packets_cc:
+        if expired_packets_cc:
+            self._cc.on_packets_expired(packets=expired_packets_cc)
+        if lost_packets_cc:
             self._cc.on_packets_lost(now=now, packets=lost_packets_cc)
             if persistent_congestion:
                 self._cc.on_persistent_congestion()

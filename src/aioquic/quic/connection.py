@@ -61,6 +61,7 @@ from .packet_builder import (
     QuicPacketBuilder,
     QuicPacketBuilderStop,
 )
+from .path_mtu import QuicPathMtuDiscovery
 from .recovery import MAX_ACK_RANGES, QuicPacketRecovery, QuicPacketSpace
 from .stream import (
     ErrorCodeChangedError,
@@ -377,7 +378,10 @@ class QuicConnection:
         session_ticket_handler: tls.SessionTicketHandler | None = None,
         token_handler: QuicTokenHandler | None = None,
     ) -> None:
-        if configuration.max_datagram_size < SMALLEST_MAX_DATAGRAM_SIZE:
+        if (
+            configuration.max_datagram_size is not None
+            and configuration.max_datagram_size < SMALLEST_MAX_DATAGRAM_SIZE
+        ):
             raise ConnectionConfigurationError(
                 "The smallest allowed maximum datagram size is "
                 f"{SMALLEST_MAX_DATAGRAM_SIZE} bytes"
@@ -480,10 +484,13 @@ class QuicConnection:
         self._local_next_stream_id_bidi = 0 if self._is_client else 1
         self._local_next_stream_id_uni = 2 if self._is_client else 3
         self._loss_at: float | None = None
-        self._max_datagram_size = configuration.max_datagram_size
+        self._max_datagram_size = (
+            configuration.max_datagram_size or SMALLEST_MAX_DATAGRAM_SIZE
+        )
         self._network_paths: list[QuicNetworkPath] = []
         self._pacing_at: float | None = None
         self._packet_number = 0
+        self._path_mtu_discovery_enabled = False
         self._peer_cid = QuicConnectionId(
             cid=os.urandom(configuration.connection_id_length), sequence_number=None
         )
@@ -505,6 +512,8 @@ class QuicConnection:
         self._remote_max_stream_data_uni = 0
         self._remote_max_streams_bidi = 0
         self._remote_max_streams_uni = 0
+        # The default is the largest UDP payload (RFC 9000 section 18.2).
+        self._remote_max_udp_payload_size = 65527
         self._remote_preferred_address: QuicPreferredAddress | None = None
         self._remote_reset_stream_at = False
         self._remote_transport_parameters: bytes | None = None
@@ -731,6 +740,21 @@ class QuicConnection:
 
         network_path = self._network_paths[0]
 
+        # Probe first, as application data can use up the congestion window. Probes are
+        # subject to congestion control too (RFC 9000 section 14.4).
+        ret = []
+        mtu_probe_size = self._next_mtu_probe_size(network_path=network_path, now=now)
+        if (
+            mtu_probe_size is not None
+            and self._loss.bytes_in_flight + mtu_probe_size
+            <= self._loss.congestion_window
+            and self._loss._pacer.next_send_time(now=now) is None
+        ):
+            ret = self._send_mtu_probe(
+                network_path=network_path, now=now, size=mtu_probe_size
+            )
+            mtu_probe_size = None
+
         # build datagrams
         builder = QuicPacketBuilder(
             host_cid=self.host_cid,
@@ -779,6 +803,15 @@ class QuicConnection:
             builder.max_flight_bytes = (
                 self._loss.congestion_window - self._loss.bytes_in_flight
             )
+            # Keep the room an MTU probe is waiting for, unless the congestion window
+            # is too small for it.
+            if (
+                mtu_probe_size is not None
+                and builder.max_flight_bytes
+                < mtu_probe_size
+                <= self._loss.congestion_window
+            ):
+                builder.max_flight_bytes = 0
             # RFC 9002 section 7 only lets probes exceed the congestion window.
             # Deviate from it for stranded HANDSHAKE data, which would otherwise
             # deadlock the handshake until the idle timeout.
@@ -801,7 +834,7 @@ class QuicConnection:
             except QuicPacketBuilderStop:
                 pass
 
-        ret = self._flush_builder(
+        ret += self._flush_builder(
             builder=builder,
             network_path=network_path,
             peer_cid=self._peer_cid.cid,
@@ -833,6 +866,23 @@ class QuicConnection:
                         )
 
         return ret
+
+    def enable_path_mtu_discovery(self) -> None:
+        """
+        Search for the largest datagrams the network path can carry, and send
+        datagrams of that size.
+
+        Only call this if the UDP socket sets the Don't Fragment bit and never
+        fragments datagrams itself. Otherwise datagrams which are too large for
+        the path may still reach the peer, as fragments.
+
+        Until the handshake is confirmed, datagrams have at most 1200 bytes. The
+        search then goes up to the configuration's `max_datagram_size`, and starts
+        again when the connection migrates to another path.
+        """
+        if not self._path_mtu_discovery_enabled:
+            self._path_mtu_discovery_enabled = True
+            self._set_max_datagram_size(SMALLEST_MAX_DATAGRAM_SIZE)
 
     def get_datagram_frame_capacity(self) -> int | None:
         """
@@ -1413,8 +1463,7 @@ class QuicConnection:
                 and packet_number > space.largest_received_packet
             ):
                 self._logger.debug("Network path %s promoted", network_path.addr)
-                self._network_paths.pop(idx)
-                self._network_paths.insert(0, network_path)
+                self._promote_network_path(network_path)
                 if network_path.peer_cid is not None:
                     self._use_reserved_peer_cid(network_path)
 
@@ -1670,8 +1719,7 @@ class QuicConnection:
 
         self._logger.debug("Network path %s restored", validated_path.addr)
         self._network_paths.remove(network_path)
-        self._network_paths.remove(validated_path)
-        self._network_paths.insert(0, validated_path)
+        self._promote_network_path(validated_path)
 
     def _alpn_handler(self, alpn_protocol: str) -> None:
         """
@@ -1855,6 +1903,24 @@ class QuicConnection:
                     crypto.teardown()
             self._loss.discard_space(self._spaces[epoch])
             self._spaces[epoch].discarded = True
+
+    def _discard_oversized_datagrams(self) -> None:
+        """
+        Discard the queued DATAGRAM frames which can no longer be sent, as they
+        would block the ones behind them.
+        """
+        capacity = self.get_datagram_frame_capacity()
+        kept = deque(
+            data
+            for data in self._datagrams_pending
+            if capacity is not None and len(data) <= capacity
+        )
+        if len(kept) < len(self._datagrams_pending):
+            self._logger.info(
+                "Dropping %d datagrams which exceed the capacity of a DATAGRAM frame",
+                len(self._datagrams_pending) - len(kept),
+            )
+        self._datagrams_pending = kept
 
     def _fetch_session_ticket(self, label: bytes) -> tls.SessionTicket | None:
         ticket = self._session_ticket_fetcher(label)
@@ -2974,8 +3040,7 @@ class QuicConnection:
         if self._is_client and network_path.peer_cid is not None:
             self._logger.debug("Migrating to server address %s", network_path.addr)
             self._use_reserved_peer_cid(network_path)
-            self._network_paths.remove(network_path)
-            self._network_paths.insert(0, network_path)
+            self._promote_network_path(network_path)
 
     def _handle_ping_frame(
         self, context: QuicReceiveContext, frame_type: int, buf: Buffer
@@ -3311,6 +3376,38 @@ class QuicConnection:
                 name="quic:key_updated",
                 data={"key_type": key_type, "trigger": trigger},
             )
+
+    def _next_mtu_probe_size(
+        self, *, network_path: QuicNetworkPath, now: float
+    ) -> int | None:
+        """
+        Return the size of the MTU probe which is due on the active path, or `None`
+        if there is none.
+
+        Probes need no timer of their own: loss detection covers them, and any
+        datagram which is acknowledged or lost leads to another call.
+        """
+        if (
+            self._close_pending
+            or not self._handshake_confirmed
+            or not self._path_mtu_discovery_enabled
+            or not network_path.is_validated
+            # Wait for the loss probe when there is one.
+            or self._probe_pending
+        ):
+            return None
+
+        if self._loss.path_mtu_discovery is None:
+            self._loss.path_mtu_discovery = QuicPathMtuDiscovery(
+                max_size=min(
+                    # By default, fill a 1500 byte IPv6 packet.
+                    self._configuration.max_datagram_size or 1452,
+                    self._remote_max_udp_payload_size,
+                ),
+                now=now,
+                size_handler=self._set_max_datagram_size,
+            )
+        return self._loss.path_mtu_discovery.next_probe_size(now=now)
 
     def _on_ack_delivery(
         self, delivery: QuicDeliveryState, space: QuicPacketSpace, highest_acked: int
@@ -3746,10 +3843,50 @@ class QuicConnection:
         )
         self._retire_connection_ids.append(connection_id.sequence_number)
 
+    def _promote_network_path(self, network_path: QuicNetworkPath) -> None:
+        """
+        Make a network path the active one.
+
+        Each path has its own MTU (RFC 9000 section 14.2), so path MTU discovery
+        starts again.
+        """
+        self._network_paths.remove(network_path)
+        self._network_paths.insert(0, network_path)
+        if self._path_mtu_discovery_enabled:
+            self._loss.path_mtu_discovery = None
+            self._set_max_datagram_size(SMALLEST_MAX_DATAGRAM_SIZE)
+
     def _push_crypto_data(self) -> None:
         for epoch, buf in self._crypto_buffers.items():
             self._crypto_streams[epoch].sender.write(bytes(buf))
             buf.clear()
+
+    def _send_mtu_probe(
+        self, *, network_path: QuicNetworkPath, now: float, size: int
+    ) -> list[tuple[bytes, NetworkAddress]]:
+        """
+        Send an MTU probe of the given size on the active path.
+        """
+        builder = QuicPacketBuilder(
+            host_cid=self.host_cid,
+            is_client=self._is_client,
+            is_mtu_probe=True,
+            max_datagram_size=size,
+            packet_number=self._packet_number,
+            peer_cid=self._peer_cid.cid,
+            quic_logger=self._quic_logger,
+            spin_bit=self._spin_bit,
+            version=self._version,
+        )
+        builder.start_packet(QuicPacketType.ONE_RTT, self._cryptos[tls.Epoch.ONE_RTT])
+        self._write_ping_frame(builder, comment="MTU probe")
+        self._loss._pacer.update_after_send(now=now)
+        return self._flush_builder(
+            builder=builder,
+            network_path=network_path,
+            peer_cid=self._peer_cid.cid,
+            now=now,
+        )
 
     def _send_probe(self) -> None:
         self._probe_pending = True
@@ -4002,18 +4139,11 @@ class QuicConnection:
         if not from_session_ticket:
             # Only a server which accepts 0-RTT data must keep the limit stored in
             # the session ticket (RFC 9221 section 3).
-            capacity = self.get_datagram_frame_capacity()
-            kept = deque(
-                data
-                for data in self._datagrams_pending
-                if capacity is not None and len(data) <= capacity
+            self._discard_oversized_datagrams()
+        if quic_transport_parameters.max_udp_payload_size is not None:
+            self._remote_max_udp_payload_size = (
+                quic_transport_parameters.max_udp_payload_size
             )
-            if len(kept) < len(self._datagrams_pending):
-                self._logger.info(
-                    "Dropping %d datagrams which the peer does not accept",
-                    len(self._datagrams_pending) - len(kept),
-                )
-            self._datagrams_pending = kept
         self._remote_reset_stream_at = bool(quic_transport_parameters.reset_stream_at)
         for param in [
             "max_data",
@@ -4060,7 +4190,7 @@ class QuicConnection:
         builder = QuicPacketBuilder(
             host_cid=self.host_cid,
             is_client=self._is_client,
-            max_datagram_size=self._max_datagram_size,
+            max_datagram_size=SMALLEST_MAX_DATAGRAM_SIZE,
             packet_number=self._packet_number,
             peer_cid=network_path.peer_cid.cid,
             quic_logger=self._quic_logger,
@@ -4176,6 +4306,27 @@ class QuicConnection:
         buf = BufferWriter()
         push_quic_transport_parameters(buf, quic_transport_parameters)
         return bytes(buf)
+
+    def _set_max_datagram_size(self, max_datagram_size: int) -> None:
+        """
+        Change the maximum size of the datagrams sent on the active path.
+        """
+        if max_datagram_size == self._max_datagram_size:
+            return
+
+        self._logger.debug(
+            "Maximum datagram size changed from %d to %d",
+            self._max_datagram_size,
+            max_datagram_size,
+        )
+        if self._quic_logger is not None:
+            self._quic_logger.log_event(
+                name="quic:mtu_updated",
+                data={"new": max_datagram_size, "old": self._max_datagram_size},
+            )
+        self._max_datagram_size = max_datagram_size
+        self._loss.update_max_datagram_size(max_datagram_size=max_datagram_size)
+        self._discard_oversized_datagrams()
 
     def _set_state(self, state: QuicConnectionState) -> None:
         self._logger.debug("%s -> %s", self._state, state)
