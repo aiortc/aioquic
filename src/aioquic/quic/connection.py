@@ -226,6 +226,17 @@ def validate_frame_type(frame_type: int) -> None:
         raise OutOfRangeError("Frame type must be between 0 and 2^62 - 1")
 
 
+def validate_reason_phrase(reason_phrase: str) -> None:
+    """
+    Raises `OutOfRangeError` if the reason phrase cannot be encoded as UTF-8
+    (RFC 9000 section 19.19).
+    """
+    try:
+        reason_phrase.encode("utf8")
+    except UnicodeEncodeError as exc:
+        raise OutOfRangeError("Reason phrase cannot be encoded as UTF-8") from exc
+
+
 def validate_reliable_size(reliable_size: int) -> None:
     """
     Raises `OutOfRangeError` if the reliable size is not between 0 and 2^62 - 1
@@ -655,11 +666,13 @@ class QuicConnection:
         :param reason_phrase: A human-readable explanation of why the
                               connection is being closed.
         :raises ~aioquic.quic.exceptions.OutOfRangeError:
-            If the error code or frame type is out of range.
+            If the error code or frame type is out of range, or the reason phrase
+            cannot be encoded as UTF-8.
         """
         validate_error_code(error_code)
         if frame_type is not None:
             validate_frame_type(frame_type)
+        validate_reason_phrase(reason_phrase)
 
         if self._close_event is None and self._state not in END_STATES:
             self._close_event = events.ConnectionTerminated(
