@@ -485,7 +485,8 @@ class QuicConnection:
         self._spin_highest_pn = 0
         self._state = QuicConnectionState.FIRSTFLIGHT
         self._streams: dict[int, QuicStream] = {}
-        self._streams_queue: list[QuicStream] = []
+        # The streams which may have something to send, in service order.
+        self._streams_queue: dict[int, QuicStream] = {}
         self._streams_blocked_bidi: list[QuicStream] = []
         self._streams_blocked_uni: list[QuicStream] = []
         self._version: int | None = None
@@ -1457,6 +1458,7 @@ class QuicConnection:
 
         stream = self._get_or_create_stream_for_send(stream_id)
         stream.sender.reset(error_code=error_code)
+        self._queue_stream(stream)
 
     def reset_stream_at(
         self, stream_id: int, error_code: int, reliable_size: int
@@ -1512,6 +1514,7 @@ class QuicConnection:
             return
         stream = self._get_or_create_stream_for_send(stream_id)
         stream.sender.reset_at(error_code=error_code, reliable_size=reliable_size)
+        self._queue_stream(stream)
 
     def send_ping(self, uid: int) -> None:
         """
@@ -1569,6 +1572,7 @@ class QuicConnection:
 
         stream = self._get_or_create_stream_for_send(stream_id)
         stream.sender.write(data, end_stream=end_stream)
+        self._queue_stream(stream)
 
     def stop_stream(self, stream_id: int, error_code: int) -> None:
         """
@@ -1604,6 +1608,7 @@ class QuicConnection:
             raise StreamStateError("Cannot stop receiving on an unknown stream")
 
         stream.receiver.stop(error_code)
+        self._queue_stream(stream)
 
     # Private
 
@@ -2047,7 +2052,6 @@ class QuicConnection:
                     max_stream_data_remote=max_stream_data_remote,
                     writable=not stream_is_unidirectional(stream_id),
                 )
-                self._streams_queue.append(stream)
             max_streams.used = stream_count
         return stream
 
@@ -2092,7 +2096,6 @@ class QuicConnection:
                 max_stream_data_remote=max_stream_data_remote,
                 readable=not is_unidirectional,
             )
-            self._streams_queue.append(stream)
             if is_unidirectional:
                 self._local_next_stream_id_uni = stream_id + 4
             else:
@@ -3035,6 +3038,7 @@ class QuicConnection:
         if event is not None:
             self._report_stream_reset(event, stream)
         self._local_max_data.used += newly_received
+        self._queue_stream(stream)
 
     def _handle_retire_connection_id_frame(
         self, context: QuicReceiveContext, frame_type: int, buf: Buffer
@@ -3106,6 +3110,7 @@ class QuicConnection:
         stream = self._get_or_create_stream(frame_type, stream_id)
         was_ended = stream.sender.is_ended
         stream.sender.reset(error_code=error_code)
+        self._queue_stream(stream)
 
         # Only report a stop which ends the sending part: once the application
         # ended it, with a FIN or a reset, it has nothing left to send.
@@ -3188,6 +3193,7 @@ class QuicConnection:
             self._report_stream_reset(pending_reset_event, stream)
 
         self._local_max_data.used += newly_received
+        self._queue_stream(stream)
 
     def _handle_stream_data_blocked_frame(
         self, context: QuicReceiveContext, frame_type: int, buf: Buffer
@@ -3306,6 +3312,7 @@ class QuicConnection:
         """
         if delivery != QuicDeliveryState.ACKED:
             stream.max_stream_data_local_sent = 0
+            self._queue_stream(stream)
 
     def _on_new_connection_id_delivery(
         self, delivery: QuicDeliveryState, connection_id: QuicConnectionId
@@ -3352,6 +3359,41 @@ class QuicConnection:
         """
         if delivery != QuicDeliveryState.ACKED:
             self._retire_connection_ids.append(sequence_number)
+
+    def _on_stop_sending_delivery(
+        self, delivery: QuicDeliveryState, stream: QuicStream
+    ) -> None:
+        """
+        Callback when a STOP_SENDING frame is acknowledged or lost.
+        """
+        stream.receiver.on_stop_sending_delivery(delivery)
+        if stream.is_pending:
+            self._queue_stream(stream)
+
+    def _on_stream_data_delivery(
+        self,
+        delivery: QuicDeliveryState,
+        stream: QuicStream,
+        start: int,
+        stop: int,
+        fin: bool,
+    ) -> None:
+        """
+        Callback when a STREAM frame is acknowledged or lost.
+        """
+        stream.sender.on_data_delivery(delivery, start, stop, fin)
+        if stream.is_pending:
+            self._queue_stream(stream)
+
+    def _on_stream_reset_delivery(
+        self, delivery: QuicDeliveryState, stream: QuicStream, reliable_size: int
+    ) -> None:
+        """
+        Callback when a RESET_STREAM or RESET_STREAM_AT frame is acknowledged or lost.
+        """
+        stream.sender.on_reset_delivery(delivery, reliable_size)
+        if stream.is_pending:
+            self._queue_stream(stream)
 
     def _path_validation_deadline(self) -> float | None:
         """
@@ -3455,6 +3497,16 @@ class QuicConnection:
         network_path.peer_cid = self._peer_cid_available.pop(0)
         self._add_network_path(network_path)
         self._logger.debug("Probing server preferred address %s", addr)
+
+    def _queue_stream(self, stream: QuicStream) -> None:
+        """
+        Queue a stream which may have something to send, unless it already is.
+
+        It joins at the back, so streams already waiting are served first.
+        """
+        # A frame can be lost after its stream was discarded.
+        if stream.stream_id in self._streams:
+            self._streams_queue.setdefault(stream.stream_id, stream)
 
     def _receive_retry_packet(
         self, header: QuicHeader, packet_without_tag: bytes, now: float
@@ -4334,7 +4386,7 @@ class QuicConnection:
                 self._write_connection_limits(builder=builder, space=space)
 
             # stream-level limits
-            for stream in self._streams.values():
+            for stream in self._streams_queue.values():
                 self._write_stream_limits(builder=builder, space=space, stream=stream)
 
             # PING (user-request)
@@ -4365,67 +4417,55 @@ class QuicConnection:
                 except QuicPacketBuilderStop:
                     break
 
-            sent: set[QuicStream] = set()
-            discarded: set[QuicStream] = set()
-            try:
-                for stream in self._streams_queue:
-                    # if the stream is finished, discard it
-                    if stream.is_finished:
-                        self._logger.debug("Stream %d discarded", stream.stream_id)
-                        self._streams.pop(stream.stream_id)
-                        if (
-                            stream_is_client_initiated(stream.stream_id)
-                            != self._is_client
-                        ):
-                            # Let the peer open a new stream for each one that
-                            # closes (RFC 9000 section 4.6).
-                            self._stream_limit(stream.stream_id).value += 1
-                        discarded.add(stream)
-                        continue
+            discarded = False
+            for stream in list(self._streams_queue.values()):
+                # Discard the stream if it is finished.
+                if stream.is_finished:
+                    self._logger.debug("Stream %d discarded", stream.stream_id)
+                    del self._streams[stream.stream_id]
+                    del self._streams_queue[stream.stream_id]
+                    if stream_is_client_initiated(stream.stream_id) != self._is_client:
+                        # Let the peer open a new stream for each one that
+                        # closes (RFC 9000 section 4.6).
+                        self._stream_limit(stream.stream_id).value += 1
+                    discarded = True
+                    continue
 
-                    # Any frame would open a stream the peer does not allow yet
-                    # (RFC 9000 section 4.6).
-                    if stream.is_blocked:
-                        continue
+                # Any frame would open a stream the peer does not allow yet
+                # (RFC 9000 section 4.6).
+                if stream.is_blocked:
+                    continue
 
-                    if stream.receiver.stop_pending:
-                        # STOP_SENDING
-                        self._write_stop_sending_frame(builder=builder, stream=stream)
+                if stream.receiver.stop_pending:
+                    # STOP_SENDING
+                    self._write_stop_sending_frame(builder=builder, stream=stream)
 
-                    if stream.sender.reset_pending:
-                        # RESET_STREAM or RESET_STREAM_AT
-                        self._write_reset_stream_frame(builder=builder, stream=stream)
-                    if not stream.sender.buffer_is_empty:
-                        # STREAM, which after a RESET_STREAM_AT only carries data
-                        # up to the reliable size. The reset may be waiting for
-                        # the credit this data makes the peer grant.
-                        used = self._write_stream_frame(
-                            builder=builder,
-                            space=space,
-                            stream=stream,
-                            max_offset=min(
-                                stream.sender.highest_offset
-                                + self._remote_max_data
-                                - self._remote_max_data_used,
-                                stream.max_stream_data_remote,
-                            ),
-                        )
-                        self._remote_max_data_used += used
-                        if used > 0:
-                            sent.add(stream)
+                if stream.sender.reset_pending:
+                    # RESET_STREAM or RESET_STREAM_AT
+                    self._write_reset_stream_frame(builder=builder, stream=stream)
+                if not stream.sender.buffer_is_empty:
+                    # STREAM, which after a RESET_STREAM_AT only carries data
+                    # up to the reliable size. The reset may be waiting for
+                    # the credit this data makes the peer grant.
+                    used = self._write_stream_frame(
+                        builder=builder,
+                        space=space,
+                        stream=stream,
+                        max_offset=min(
+                            stream.sender.highest_offset
+                            + self._remote_max_data
+                            - self._remote_max_data_used,
+                            stream.max_stream_data_remote,
+                        ),
+                    )
+                    self._remote_max_data_used += used
+                    if used > 0:
+                        # Let the other streams send before this one does again.
+                        del self._streams_queue[stream.stream_id]
+                        self._streams_queue[stream.stream_id] = stream
 
-            finally:
-                # Make a new stream service order, putting served ones at the end.
-                #
-                # This method of updating the streams queue ensures that discarded
-                # streams are removed and ones which sent are moved to the end even
-                # if an exception occurs in the loop.
-                self._streams_queue = [
-                    stream
-                    for stream in self._streams_queue
-                    if not (stream in discarded or stream in sent)
-                ]
-                self._streams_queue.extend(sent)
+                if not stream.is_pending:
+                    del self._streams_queue[stream.stream_id]
 
             if builder.packet_is_empty:
                 # Discarded streams may let the peer open new ones, which the next
@@ -4784,8 +4824,8 @@ class QuicConnection:
         buf = builder.start_frame(
             frame_type=frame_type,
             capacity=capacity,
-            handler=stream.sender.on_reset_delivery,
-            handler_args=(reliable_size,),
+            handler=self._on_stream_reset_delivery,
+            handler_args=(stream, reliable_size),
         )
         frame = stream.sender.get_reset_frame()
         self._remote_max_data_used += newly_sent
@@ -4831,7 +4871,8 @@ class QuicConnection:
         buf = builder.start_frame(
             frame_type=QuicFrameType.STOP_SENDING,
             capacity=STOP_SENDING_FRAME_CAPACITY,
-            handler=stream.receiver.on_stop_sending_delivery,
+            handler=self._on_stop_sending_delivery,
+            handler_args=(stream,),
         )
         frame = stream.receiver.get_stop_frame()
         buf.push_uint_var(frame.stream_id)
@@ -4877,8 +4918,13 @@ class QuicConnection:
             buf = builder.start_frame(
                 frame_type,
                 capacity=frame_overhead,
-                handler=stream.sender.on_data_delivery,
-                handler_args=(frame.offset, frame.offset + len(frame.data), frame.fin),
+                handler=self._on_stream_data_delivery,
+                handler_args=(
+                    stream,
+                    frame.offset,
+                    frame.offset + len(frame.data),
+                    frame.fin,
+                ),
             )
             buf.push_uint_var(stream.stream_id)
             if frame.offset:

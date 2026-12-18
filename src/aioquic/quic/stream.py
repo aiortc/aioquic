@@ -545,3 +545,15 @@ class QuicStream:
     @property
     def is_finished(self) -> bool:
         return self.receiver.is_finished and self.sender.is_finished
+
+    @property
+    def is_pending(self) -> bool:
+        """
+        Whether the stream has something to send, or is ready to be discarded.
+        """
+        return (
+            not self.sender.buffer_is_empty
+            or self.sender.reset_pending
+            or self.receiver.stop_pending
+            or self.is_finished
+        )
