@@ -74,6 +74,7 @@ Features
    * Reno and CUBIC (`RFC 9438`_) congestion control
    * IPv4 and IPv6 support
    * connection migration, NAT rebinding and server preferred addresses
+   * path MTU discovery (`RFC 8899`_)
    * datagram frames conforming with `RFC 9221`_
    * logging TLS traffic secrets
    * logging QUIC events in QLOG format
@@ -117,6 +118,7 @@ License
 .. _security policy: https://github.com/aiortc/aioquic/blob/main/SECURITY.md
 .. _security advisories: https://github.com/aiortc/aioquic/security/advisories
 .. _RFC 9846: https://datatracker.ietf.org/doc/html/rfc9846
+.. _RFC 8899: https://datatracker.ietf.org/doc/html/rfc8899
 .. _RFC 9000: https://datatracker.ietf.org/doc/html/rfc9000
 .. _RFC 9001: https://datatracker.ietf.org/doc/html/rfc9001
 .. _RFC 9002: https://datatracker.ietf.org/doc/html/rfc9002
