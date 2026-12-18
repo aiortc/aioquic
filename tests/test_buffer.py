@@ -1,4 +1,11 @@
-from aioquic.buffer import Buffer, BufferReadError, BufferWriteError, size_uint_var
+from aioquic.buffer import (
+    Buffer,
+    BufferReadError,
+    BufferWriteError,
+    BufferWriter,
+    encode_uint_var,
+    size_uint_var,
+)
 
 from .utils import TestCase
 
@@ -176,6 +183,52 @@ class BufferTest(TestCase):
         self.assertEqual(buf.tell(), 8)
 
 
+class BufferWriterTest(TestCase):
+    def test_push_bytes(self) -> None:
+        buf = BufferWriter()
+        buf.push_bytes(b"\x08\x07")
+        buf.push_bytes(b"\x06\x05\x04")
+        self.assertEqual(buf, b"\x08\x07\x06\x05\x04")
+
+    def test_push_bytes_zero(self) -> None:
+        buf = BufferWriter()
+        buf.push_bytes(b"")
+        self.assertEqual(buf, b"")
+
+    def test_push_uint8(self) -> None:
+        buf = BufferWriter()
+        buf.push_uint8(0x08)
+        buf.push_uint8(0x07)
+        self.assertEqual(buf, b"\x08\x07")
+
+    def test_push_uint16(self) -> None:
+        buf = BufferWriter()
+        buf.push_uint16(0x0807)
+        buf.push_uint16(0x0605)
+        self.assertEqual(buf, b"\x08\x07\x06\x05")
+
+    def test_push_uint32(self) -> None:
+        buf = BufferWriter()
+        buf.push_uint32(0x08070605)
+        buf.push_uint32(0x04030201)
+        self.assertEqual(buf, b"\x08\x07\x06\x05\x04\x03\x02\x01")
+
+    def test_push_uint64(self) -> None:
+        buf = BufferWriter()
+        buf.push_uint64(0x0807060504030201)
+        buf.push_uint64(0x1817161514131211)
+        self.assertEqual(
+            buf,
+            b"\x08\x07\x06\x05\x04\x03\x02\x01\x18\x17\x16\x15\x14\x13\x12\x11",
+        )
+
+    def test_push_uint_var(self) -> None:
+        buf = BufferWriter()
+        buf.push_uint_var(37)
+        buf.push_uint_var(15293)
+        self.assertEqual(buf, b"\x25\x7b\xbd")
+
+
 class UintVarTest(TestCase):
     def roundtrip(self, data: bytes, value: int) -> None:
         buf = Buffer(data=data)
@@ -185,6 +238,8 @@ class UintVarTest(TestCase):
         buf = Buffer(capacity=8)
         buf.push_uint_var(value)
         self.assertEqual(buf.data, data)
+
+        self.assertEqual(encode_uint_var(value), data)
 
     def test_uint_var(self) -> None:
         # 1 byte
@@ -204,6 +259,12 @@ class UintVarTest(TestCase):
         # 8 bytes
         self.roundtrip(b"\xc2\x19\x7c\x5e\xff\x14\xe8\x8c", 151288809941952652)
         self.roundtrip(b"\xff\xff\xff\xff\xff\xff\xff\xff", 4611686018427387903)
+
+    def test_encode_uint_var_too_big(self) -> None:
+        with self.assertRaisesMessage(
+            ValueError, "Integer is too big for a variable-length integer"
+        ):
+            encode_uint_var(4611686018427387904)
 
     def test_pull_uint_var_truncated(self) -> None:
         buf = Buffer(capacity=0)

@@ -1,3 +1,4 @@
+from aioquic.buffer import BufferWriteError
 from aioquic.quic.configuration import SMALLEST_MAX_DATAGRAM_SIZE
 from aioquic.quic.crypto import CryptoPair
 from aioquic.quic.packet import QuicFrameType, QuicPacketType, QuicProtocolVersion
@@ -572,6 +573,18 @@ class QuicPacketBuilderTest(TestCase):
 
         # check builder
         self.assertEqual(builder.packet_number, 0)
+
+    def test_short_header_frame_too_large(self) -> None:
+        builder = create_builder()
+        crypto = create_crypto()
+
+        # The frame is one byte larger than the remaining space.
+        builder.start_packet(QuicPacketType.ONE_RTT, crypto)
+        buf = builder.start_frame(QuicFrameType.CRYPTO)
+        buf.push_bytes(bytes(builder.remaining_buffer_space + 1))
+
+        with self.assertRaisesMessage(BufferWriteError, "Write out of bounds"):
+            builder.flush()
 
     def test_short_header_full_length(self) -> None:
         builder = create_builder()

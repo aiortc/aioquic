@@ -5,7 +5,7 @@ from enum import Enum, IntEnum
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..buffer import UINT_VAR_MAX_SIZE, Buffer, size_uint_var
+from ..buffer import UINT_VAR_MAX_SIZE, Buffer, BufferWriter, size_uint_var
 from .rangeset import RangeSet
 
 PACKET_LONG_HEADER = 0x80
@@ -641,7 +641,9 @@ def pull_ack_frame(buf: Buffer) -> tuple[RangeSet, int]:
     return rangeset, delay
 
 
-def push_ack_frame(buf: Buffer, rangeset: RangeSet, delay: int, capacity: int) -> int:
+def push_ack_frame(
+    buf: BufferWriter, rangeset: RangeSet, delay: int, capacity: int
+) -> int:
     """
     Push an ACK frame of at most `capacity` bytes, omitting the oldest ranges
     which may not fit (RFC 9000 section 13.2.3), and return the number of ranges

@@ -160,16 +160,42 @@ class Buffer:
         """
         Push a QUIC variable-length unsigned integer.
         """
-        if value <= 0x3F:
-            self.push_uint8(value)
-        elif value <= 0x3FFF:
-            self._push(_uint16, value | 0x4000)
-        elif value <= 0x3FFFFFFF:
-            self._push(_uint32, value | 0x80000000)
-        elif value <= 0x3FFFFFFFFFFFFFFF:
-            self._push(_uint64, value | 0xC000000000000000)
-        else:
-            raise ValueError("Integer is too big for a variable-length integer")
+        self.push_bytes(encode_uint_var(value))
+
+
+class BufferWriter(bytearray):
+    """
+    Data which grows as values are pushed to the end of it.
+    """
+
+    __slots__ = ()
+
+    push_bytes = bytearray.extend
+    push_uint8 = bytearray.append
+
+    def push_uint16(self, value: int) -> None:
+        """
+        Push a 16-bit unsigned integer.
+        """
+        self += _uint16.pack(value)
+
+    def push_uint32(self, value: int) -> None:
+        """
+        Push a 32-bit unsigned integer.
+        """
+        self += _uint32.pack(value)
+
+    def push_uint64(self, value: int) -> None:
+        """
+        Push a 64-bit unsigned integer.
+        """
+        self += _uint64.pack(value)
+
+    def push_uint_var(self, value: int) -> None:
+        """
+        Push a QUIC variable-length unsigned integer.
+        """
+        self += encode_uint_var(value)
 
 
 UINT_VAR_MAX = 0x3FFFFFFFFFFFFFFF
@@ -180,9 +206,16 @@ def encode_uint_var(value: int) -> bytes:
     """
     Encode a variable-length unsigned integer.
     """
-    buf = Buffer(capacity=UINT_VAR_MAX_SIZE)
-    buf.push_uint_var(value)
-    return buf.data
+    if value <= 0x3F:
+        return value.to_bytes(1, "big")
+    elif value <= 0x3FFF:
+        return _uint16.pack(value | 0x4000)
+    elif value <= 0x3FFFFFFF:
+        return _uint32.pack(value | 0x80000000)
+    elif value <= 0x3FFFFFFFFFFFFFFF:
+        return _uint64.pack(value | 0xC000000000000000)
+    else:
+        raise ValueError("Integer is too big for a variable-length integer")
 
 
 def size_uint_var(value: int) -> int:
