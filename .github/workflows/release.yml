@@ -10,7 +10,21 @@ permissions:
 jobs:
 
   build:
-    uses: ./.github/workflows/build.yml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Install packages
+        run: pip install build
+      - name: Build package
+        run: python -m build
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
 
   publish:
     runs-on: ubuntu-latest
@@ -21,10 +35,10 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Download packages
+      - name: Download package
         uses: actions/download-artifact@v8
         with:
-          merge-multiple: true
+          name: dist
           path: dist/
       - name: Publish package
         uses: pypa/gh-action-pypi-publish@release/v1
