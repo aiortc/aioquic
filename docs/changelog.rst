@@ -1,6 +1,56 @@
 Changelog
 =========
 
+1.10.0
+------
+
+* Make aioquic a pure-Python package, by rewriting its last C extension in
+  Python. A single wheel now works on every platform, and building from source
+  no longer requires a compiler.
+
+TLS
+~~~
+
+* Only use 0-RTT with the application protocol of the connection which issued
+  the session ticket, as :rfc:`9846` requires. Tickets stored by earlier
+  versions still resume sessions, but without 0-RTT if ALPN is used.
+
+QUIC
+~~~~
+
+* Add path MTU discovery (:rfc:`8899`), which sends datagrams larger than 1200
+  bytes when the network path carries them, and lowers the CPU cost of bulk
+  transfers. Applications which manage their own UDP socket enable it with
+  :meth:`~aioquic.quic.connection.QuicConnection.enable_path_mtu_discovery`.
+  :attr:`~aioquic.quic.configuration.QuicConfiguration.max_datagram_size` is
+  then the largest size to try, and now defaults to ``None``.
+* Send two datagrams instead of one when a probe timeout fires, so that lost
+  data reaches the peer sooner when there are further losses.
+* Send rejected 0-RTT data again as soon as the handshake allows it, instead
+  of waiting for loss recovery, and within the server's new limits. The
+  connection was closed with ``FLOW_CONTROL_ERROR`` if these were lower than
+  the session ticket's.
+* Shorten close reasons which do not fit in a packet, instead of raising an
+  exception when sending datagrams.
+* Make :meth:`~aioquic.quic.connection.QuicConnection.close` raise
+  :class:`~aioquic.quic.exceptions.OutOfRangeError` for a reason which cannot
+  be encoded as UTF-8.
+* Stop growing the CUBIC congestion window when packets sent before a loss are
+  acknowledged.
+* Lower the CPU cost of sending packets on connections with many idle streams.
+* Lower the memory and CPU cost of connections which mostly receive data, by
+  limiting how many of the packets they send only to acknowledge it are
+  tracked.
+
+asyncio
+~~~~~~~
+
+* Enable path MTU discovery on Linux, Windows and macOS 15 or later.
+  Connections always start with datagrams of 1200 bytes, then work up to
+  :attr:`~aioquic.quic.configuration.QuicConfiguration.max_datagram_size`, or
+  to 1452 bytes if it is not set. Set it to 1200 to never send larger
+  datagrams.
+
 1.9.3
 -----
 
