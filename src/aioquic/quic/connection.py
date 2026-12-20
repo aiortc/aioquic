@@ -306,6 +306,31 @@ class QuicConnectionId:
     was_sent: bool = False
 
 
+@dataclass(frozen=True, kw_only=True)
+class QuicConnectionStatistics:
+    """
+    Statistics about a connection's current network path, as returned by
+    :meth:`QuicConnection.get_statistics`.
+
+    The field names are those of qlog's ``recovery:metrics_updated`` event.
+    """
+
+    smoothed_rtt: float | None
+    "The smoothed round-trip time in seconds, or `None` before the first sample."
+
+    min_rtt: float | None
+    "The smallest round-trip time sample in seconds, or `None` before the first one."
+
+    latest_rtt: float | None
+    "The latest round-trip time sample in seconds, or `None` before the first one."
+
+    rtt_variance: float | None
+    "The round-trip time variation in seconds, or `None` before the first sample."
+
+    congestion_window: int
+    "The congestion window in bytes: how much data may be in flight."
+
+
 class QuicConnectionState(Enum):
     FIRSTFLIGHT = 0
     CONNECTED = 1
@@ -854,6 +879,29 @@ class QuicConnection:
         if self._network_paths:
             return self._network_paths[0].addr
         return None
+
+    def get_statistics(self) -> QuicConnectionStatistics:
+        """
+        Return statistics about the connection's current network path.
+
+        The round-trip times are measured as described in RFC 9002 section 5.
+        """
+        loss = self._loss
+        if not loss._rtt_initialized:
+            return QuicConnectionStatistics(
+                smoothed_rtt=None,
+                min_rtt=None,
+                latest_rtt=None,
+                rtt_variance=None,
+                congestion_window=loss.congestion_window,
+            )
+        return QuicConnectionStatistics(
+            smoothed_rtt=loss._rtt_smoothed,
+            min_rtt=loss._rtt_min,
+            latest_rtt=loss._rtt_latest,
+            rtt_variance=loss._rtt_variance,
+            congestion_window=loss.congestion_window,
+        )
 
     def get_timer(self) -> float | None:
         """

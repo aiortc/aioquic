@@ -5,7 +5,7 @@ import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from typing import Any
 from unittest import skipIf
 from unittest.mock import patch
@@ -25,6 +25,7 @@ from aioquic.quic.connection import (
     QuicConnectionError,
     QuicConnectionId,
     QuicConnectionState,
+    QuicConnectionStatistics,
     QuicNetworkPath,
     QuicReceiveContext,
     dump_cid,
@@ -3016,6 +3017,86 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             self.assertAlmostEqual(client.get_timer(), 60.2)  # idle timeout
             self.assertSentPackets(client, [0, 0, 1])
             self.assertEvents(client, [])
+
+    def test_get_statistics(self) -> None:
+        """
+        Check the statistics follow the RTT samples and the congestion window.
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+
+            # Before the first RTT sample, only the congestion window is known.
+            self.assertEqual(
+                client.get_statistics(),
+                QuicConnectionStatistics(
+                    smoothed_rtt=None,
+                    min_rtt=None,
+                    latest_rtt=None,
+                    rtt_variance=None,
+                    congestion_window=12000,
+                ),
+            )
+
+            # The handshake gives the client 100 ms RTT samples.
+            now = self.handshake(client, server, now=0.0)
+            stats = client.get_statistics()
+            self.assertAlmostEqual(stats.smoothed_rtt, 0.1)
+            self.assertAlmostEqual(stats.min_rtt, 0.1)
+            self.assertAlmostEqual(stats.latest_rtt, 0.1)
+            self.assertAlmostEqual(stats.rtt_variance, 0.0375)
+            self.assertEqual(stats.congestion_window, 13047)
+
+            # The statistics are a snapshot.
+            with self.assertRaises(FrozenInstanceError):
+                stats.smoothed_rtt = 0.0  # type: ignore[misc]
+
+            # Client sends stream data, which takes two ticks to reach the server.
+            client.send_stream_data(0, b"ping")
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [35])
+            now = self.advance_by_tick(now)
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+
+            # Client receives the ACK, a 150 ms RTT sample.
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [32])
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            stats = client.get_statistics()
+            self.assertAlmostEqual(stats.smoothed_rtt, 0.10625)
+            self.assertAlmostEqual(stats.min_rtt, 0.1)
+            self.assertAlmostEqual(stats.latest_rtt, 0.15)
+            self.assertAlmostEqual(stats.rtt_variance, 0.040625)
+            self.assertEqual(stats.congestion_window, 13082)
+
+            # Client sends two packets, the first of which is lost.
+            client.send_stream_data(0, b"lost")
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [36])
+            client.send_stream_data(0, b"received")
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [40])
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+
+            # Client receives the ACK of the second packet, a 100 ms RTT sample.
+            items = server.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [34])
+            now = self.advance_by_tick(now)
+            client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
+            stats = client.get_statistics()
+            self.assertAlmostEqual(stats.smoothed_rtt, 0.10546875)
+            self.assertAlmostEqual(stats.min_rtt, 0.1)
+            self.assertAlmostEqual(stats.latest_rtt, 0.1)
+            self.assertAlmostEqual(stats.rtt_variance, 0.03203125)
+            self.assertEqual(stats.congestion_window, 13122)
+
+            # The first packet is declared lost when the loss timer fires, which
+            # halves the congestion window.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            self.assertEqual(client.get_statistics().congestion_window, 6561)
 
     def test_idle_timeout_restarted_on_send(self) -> None:
         """
