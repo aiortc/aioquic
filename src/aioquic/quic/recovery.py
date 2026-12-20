@@ -323,8 +323,9 @@ class QuicPacketRecovery:
             self._rtt_latest = max(latest_rtt, 0.001)
             if self._rtt_latest < self._rtt_min:
                 self._rtt_min = self._rtt_latest
-            if self._rtt_latest > self._rtt_min + ack_delay:
-                self._rtt_latest -= ack_delay
+            adjusted_rtt = self._rtt_latest
+            if adjusted_rtt > self._rtt_min + ack_delay:
+                adjusted_rtt -= ack_delay
 
             if not self._rtt_initialized:
                 self._rtt_first_sample_time = now
@@ -333,11 +334,9 @@ class QuicPacketRecovery:
                 self._rtt_smoothed = latest_rtt
             else:
                 self._rtt_variance = 3 / 4 * self._rtt_variance + 1 / 4 * abs(
-                    self._rtt_min - self._rtt_latest
+                    self._rtt_smoothed - adjusted_rtt
                 )
-                self._rtt_smoothed = (
-                    7 / 8 * self._rtt_smoothed + 1 / 8 * self._rtt_latest
-                )
+                self._rtt_smoothed = 7 / 8 * self._rtt_smoothed + 1 / 8 * adjusted_rtt
 
             # inform congestion controller
             self._cc.on_rtt_measurement(now=now, rtt=latest_rtt)

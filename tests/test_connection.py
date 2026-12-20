@@ -640,7 +640,7 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             self.assertAlmostEqual(client.get_timer(), 60.475)  # idle timeout
             self.assertSentPackets(client, [0, 0, 0])
             self.assertEvents(client, [])
-            self.assertAlmostEqual(client._loss._rtt_latest, 0.100424)
+            self.assertAlmostEqual(client._loss._rtt_latest, 0.125)
             self.assertAlmostEqual(client._loss._rtt_smoothed, 0.100053)
 
     def test_connect_with_0rtt_and_amplification_limited_paced_response(self) -> None:

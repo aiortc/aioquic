@@ -313,6 +313,32 @@ class QuicPacketRecoveryTest(TestCase):
             self.recovery.get_loss_detection_time(amplification_limited=False), 0.2
         )
 
+    def test_on_ack_received_ack_delay(self) -> None:
+        """
+        Check the ACK delay is deducted from the RTT sample for the smoothed RTT
+        and the RTT variance, but not for the latest RTT, which determines when
+        packets are declared lost (RFC 9002 sections 5.1, 5.3 and 6.1.2).
+        """
+        space = self.ONE_RTT_SPACE
+        send_one_rtt_packets(self.recovery, space, {0: 0.0, 1: 1.0, 2: 1.0})
+
+        # The first sample is 100 ms.
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(0, 1)]), ack_delay=0.0, now=0.1, space=space
+        )
+
+        # The second sample is 200 ms, including an ACK delay of 20 ms.
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(2, 3)]), ack_delay=0.02, now=1.2, space=space
+        )
+        self.assertAlmostEqual(self.recovery._rtt_latest, 0.2)
+        self.assertAlmostEqual(self.recovery._rtt_min, 0.1)
+        self.assertAlmostEqual(self.recovery._rtt_smoothed, 0.11)
+        self.assertAlmostEqual(self.recovery._rtt_variance, 0.0575)
+
+        # Packet 1 is declared lost 9/8 of the latest RTT after it was sent.
+        self.assertAlmostEqual(space.loss_time, 1.225)
+
     def test_on_ack_received_ack_eliciting(self) -> None:
         packet = QuicSentPacket(
             epoch=tls.Epoch.ONE_RTT,
@@ -384,6 +410,36 @@ class QuicPacketRecoveryTest(TestCase):
         self.assertEqual(self.recovery._rtt_latest, 0.0)
         self.assertEqual(self.recovery._rtt_min, math.inf)
         self.assertEqual(self.recovery._rtt_smoothed, 0.0)
+
+    def test_on_ack_received_rtt_variance(self) -> None:
+        """
+        Check the RTT variance is the deviation from the smoothed RTT, not from
+        the minimum RTT (RFC 9002 section 5.3).
+        """
+        space = self.ONE_RTT_SPACE
+        send_one_rtt_packets(self.recovery, space, {0: 0.0, 1: 1.0, 2: 2.0})
+
+        # The first sample is 100 ms.
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(0, 1)]), ack_delay=0.0, now=0.1, space=space
+        )
+        self.assertAlmostEqual(self.recovery._rtt_smoothed, 0.1)
+        self.assertAlmostEqual(self.recovery._rtt_variance, 0.05)
+
+        # The second sample is 180 ms, 80 ms above the smoothed RTT.
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(1, 2)]), ack_delay=0.0, now=1.18, space=space
+        )
+        self.assertAlmostEqual(self.recovery._rtt_smoothed, 0.11)
+        self.assertAlmostEqual(self.recovery._rtt_variance, 0.0575)
+
+        # The third sample is 110 ms, equal to the smoothed RTT.
+        self.recovery.on_ack_received(
+            ack_rangeset=RangeSet([range(2, 3)]), ack_delay=0.0, now=2.11, space=space
+        )
+        self.assertAlmostEqual(self.recovery._rtt_min, 0.1)
+        self.assertAlmostEqual(self.recovery._rtt_smoothed, 0.11)
+        self.assertAlmostEqual(self.recovery._rtt_variance, 0.043125)
 
     def test_on_ack_received_with_ranges(self) -> None:
         # Packets 1 and 3 were acknowledged and packet 2 lost earlier, so the first
