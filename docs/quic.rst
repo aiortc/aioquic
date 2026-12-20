@@ -13,6 +13,9 @@ Connection
     .. autoclass:: QuicConnection
         :members:
 
+    .. autoclass:: QuicConnectionStatistics
+        :members:
+
     .. autofunction:: stream_is_client_initiated
 
     .. autofunction:: stream_is_unidirectional
