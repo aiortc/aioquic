@@ -13,7 +13,6 @@ from functools import partial
 from typing import Any, TypeVar, cast
 
 import certifi
-import service_identity
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.backends import default_backend
@@ -35,7 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.types import (
 )
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from OpenSSL import crypto
+from cryptography.x509.verification import PolicyBuilder, Store, VerificationError
 
 from .buffer import Buffer, BufferReadError, BufferWriter
 
@@ -209,6 +208,29 @@ def hkdf_extract(
     return h.finalize()
 
 
+def _certificate_names(
+    certificate: x509.Certificate,
+) -> list[x509.DNSName | x509.IPAddress]:
+    """
+    Return the DNS names and IP addresses `certificate` is valid for.
+    """
+    try:
+        alternative_names = certificate.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value
+    except x509.ExtensionNotFound:
+        return []
+    names: list[x509.DNSName | x509.IPAddress] = []
+    for dns_name in alternative_names.get_values_for_type(x509.DNSName):
+        # A wildcard is a pattern, so use a name it covers.
+        if dns_name.startswith("*."):
+            dns_name = "wildcard" + dns_name[1:]
+        names.append(x509.DNSName(dns_name))
+    for ip_address in alternative_names.get_values_for_type(x509.IPAddress):
+        names.append(x509.IPAddress(ip_address))
+    return names
+
+
 def _load_cert_chain(
     certfile: str | os.PathLike,
     keyfile: str | os.PathLike | None = None,
@@ -265,79 +287,71 @@ def verify_certificate(
     if now > certificate.not_valid_after_utc:
         raise AlertCertificateExpired("Certificate is no longer valid")
 
-    # Verify the subject.
-    if server_name is not None:
-        try:
-            ipaddress.ip_address(server_name)
-        except ValueError:
-            is_ip = False
-        else:
-            is_ip = True
-
-        try:
-            if is_ip:
-                service_identity.cryptography.verify_certificate_ip_address(
-                    certificate, server_name
-                )
-            else:
-                service_identity.cryptography.verify_certificate_hostname(
-                    certificate, server_name
-                )
-
-        except (
-            service_identity.CertificateError,
-            service_identity.VerificationError,
-        ) as exc:
-            try:
-                patterns = service_identity.cryptography.extract_patterns(certificate)
-            except service_identity.CertificateError:
-                # The certificate has an invalid pattern, which exc describes.
-                patterns = []
-            if len(patterns) == 0:
-                errmsg = str(exc)
-            elif len(patterns) == 1:
-                errmsg = f"hostname {server_name!r} doesn't match {patterns[0]!r}"
-            else:
-                patterns_repr = ", ".join(repr(pattern) for pattern in patterns)
-                errmsg = (
-                    f"hostname {server_name!r} doesn't match either of {patterns_repr}"
-                )
-
-            raise AlertBadCertificate(errmsg) from exc
-        except Exception as exc:
-            # The certificate's extensions are only parsed when accessed, and
-            # cryptography has no common class for its parsing errors.
-            raise AlertBadCertificate(
-                "Certificate extensions could not be parsed"
-            ) from exc
-
     # Load the trusted CAs.
-    store = crypto.X509Store()
+    anchors: list[x509.Certificate] = []
 
     if cadata is None and cafile is None and capath is None:
         # Load defaults from certifi.
-        store.load_locations(certifi.where())
+        cafile = certifi.where()
 
     if cadata is not None:
-        for cert in x509.load_pem_x509_certificates(cadata):
-            store.add_cert(crypto.X509.from_cryptography(cert))
+        anchors.extend(x509.load_pem_x509_certificates(cadata))
 
-    if cafile is not None or capath is not None:
-        store.load_locations(cafile, capath)
+    if cafile is not None:
+        with open(cafile, "rb") as fp:
+            anchors.extend(x509.load_pem_x509_certificates(fp.read()))
 
-    # Verify the certificate chain.
+    if capath is not None:
+        # Read the directory as OpenSSL does: only the files named after the
+        # hash of a certificate's subject, such as those c_rehash creates.
+        for name in sorted(os.listdir(capath)):
+            if re.fullmatch(r"[0-9a-f]{8}\.[0-9]+", name):
+                with open(os.path.join(capath, name), "rb") as fp:
+                    anchors.extend(x509.load_pem_x509_certificates(fp.read()))
+
+    # Names are only parsed when accessed, and the verifier accepts a malformed
+    # one, so parse them first.
     try:
-        # OpenSSL parses certificates more strictly than cryptography.
-        store_ctx = crypto.X509StoreContext(
-            store,
-            crypto.X509.from_cryptography(certificate),
-            [crypto.X509.from_cryptography(cert) for cert in chain],
-        )
-        store_ctx.verify_certificate()
-    except crypto.Error as exc:
+        for cert in [certificate, *chain]:
+            _ = (cert.subject, cert.issuer)
+    except ValueError as exc:
         raise AlertBadCertificate("Certificate could not be parsed") from exc
-    except crypto.X509StoreContextError as exc:
-        raise AlertBadCertificate(exc.args[0])
+
+    # Verify the certificate chain and the subject. The verifier always checks a
+    # name, so without a server name, it checks one of the certificate's own.
+    if not anchors:
+        raise AlertBadCertificate("No trusted CA certificates were found")
+    subjects: list[x509.DNSName | x509.IPAddress]
+    if server_name is None:
+        try:
+            subjects = _certificate_names(certificate)
+        except Exception as exc:
+            raise AlertBadCertificate(
+                "Certificate extensions could not be parsed"
+            ) from exc
+    else:
+        try:
+            subjects = [x509.IPAddress(ipaddress.ip_address(server_name))]
+        except ValueError:
+            subjects = [x509.DNSName(server_name)]
+    policy = PolicyBuilder().store(Store(anchors)).time(now)
+    for subject in subjects:
+        try:
+            verifier = policy.build_server_verifier(subject)
+        except ValueError as exc:
+            # cryptography refuses names which are not valid hostnames, such as
+            # those with underscores (RFC 5280 section 4.2.1.6).
+            if server_name is not None:
+                raise AlertBadCertificate(
+                    "Server name is not a valid DNS name"
+                ) from exc
+            continue
+        try:
+            verifier.verify(certificate, chain)
+        except VerificationError as exc:
+            raise AlertBadCertificate(str(exc)) from exc
+        return
+    raise AlertBadCertificate("Certificate has no name to verify it against")
 
 
 class CipherSuite(IntEnum):

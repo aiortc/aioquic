@@ -1,7 +1,10 @@
 import dataclasses
 import datetime
 import hashlib
+import os
+import shutil
 import ssl
+import tempfile
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -1609,7 +1612,9 @@ class ContextTest(TestCase):
         server = self.create_server()
 
         with self.assertRaisesMessage(
-            tls.AlertBadCertificate, "unable to get local issuer certificate"
+            tls.AlertBadCertificate,
+            "validation failed: candidates exhausted: "
+            "all candidates exhausted with no interior errors",
         ):
             self._handshake(client, server)
 
@@ -2767,7 +2772,9 @@ class VerifyCertificateTest(TestCase):
 
             # fail
             with self.assertRaisesMessage(
-                tls.AlertBadCertificate, "unable to get local issuer certificate"
+                tls.AlertBadCertificate,
+                "validation failed: candidates exhausted: "
+                "all candidates exhausted with no interior errors",
             ):
                 verify_certificate(certificate=certificate, server_name="localhost")
 
@@ -2778,13 +2785,46 @@ class VerifyCertificateTest(TestCase):
                 server_name="localhost",
             )
 
+    def test_verify_certificate_chain_capath(self) -> None:
+        with open(SERVER_CERTFILE, "rb") as fp:
+            certificate = x509.load_pem_x509_certificate(fp.read())
+
+        with tempfile.TemporaryDirectory() as capath:
+            # Only the files named after a subject hash are read.
+            shutil.copy(SERVER_CACERTFILE, os.path.join(capath, "0123abcd.0"))
+            with open(os.path.join(capath, "README"), "w") as fp:
+                fp.write("not a certificate")
+
+            with patch("aioquic.tls.utcnow") as mock_utcnow:
+                mock_utcnow.return_value = certificate.not_valid_before_utc
+                verify_certificate(
+                    capath=capath, certificate=certificate, server_name="localhost"
+                )
+
+    def test_verify_certificate_chain_capath_without_certificates(self) -> None:
+        with open(SERVER_CERTFILE, "rb") as fp:
+            certificate = x509.load_pem_x509_certificate(fp.read())
+
+        with tempfile.TemporaryDirectory() as capath:
+            # The CA certificate's file is not named after its subject hash.
+            shutil.copy(SERVER_CACERTFILE, os.path.join(capath, "ca.pem"))
+
+            with patch("aioquic.tls.utcnow") as mock_utcnow:
+                mock_utcnow.return_value = certificate.not_valid_before_utc
+                with self.assertRaisesMessage(
+                    tls.AlertBadCertificate, "No trusted CA certificates were found"
+                ):
+                    verify_certificate(
+                        capath=capath, certificate=certificate, server_name="localhost"
+                    )
+
     def test_verify_certificate_chain_malformed(self) -> None:
         certificate, _ = generate_ec_certificate(
             alternative_names=["example.com"], common_name="example.com"
         )
 
-        # Make the subject's UTF8String invalid, which cryptography accepts
-        # but OpenSSL does not.
+        # Make the subject's UTF8String invalid, which cryptography only
+        # detects when the name is parsed.
         malformed = x509.load_der_x509_certificate(
             certificate.public_bytes(serialization.Encoding.DER).replace(
                 b"\x0c\x0bexample.com", b"\x0c\x0b\xffxample.com"
@@ -2806,15 +2846,12 @@ class VerifyCertificateTest(TestCase):
             mock_utcnow.return_value = certificate.not_valid_before_utc
 
             # fail
-            with self.assertRaises(tls.AlertBadCertificate) as cm:
+            with self.assertRaisesMessage(
+                tls.AlertBadCertificate,
+                "validation failed: candidates exhausted: "
+                "all candidates exhausted with no interior errors",
+            ):
                 verify_certificate(certificate=certificate, server_name="localhost")
-            self.assertIn(
-                str(cm.exception),
-                (
-                    "self signed certificate",
-                    "self-signed certificate",
-                ),
-            )
 
             # ok
             verify_certificate(
@@ -2822,6 +2859,67 @@ class VerifyCertificateTest(TestCase):
                 certificate=certificate,
                 server_name="localhost",
             )
+
+    def test_verify_certificate_chain_server_name_with_underscore(self) -> None:
+        # The certificate matches, but the server name is not a valid hostname.
+        for alternative_name in ["*.example.com", "bad_name.example.com"]:
+            with self.subTest(alternative_name):
+                certificate, _ = generate_ec_certificate(
+                    alternative_names=[alternative_name], common_name="example.com"
+                )
+                self.assertVerifyFails(
+                    certificate,
+                    tls.AlertBadCertificate("Server name is not a valid DNS name"),
+                    server_name="bad_name.example.com",
+                )
+
+    def test_verify_certificate_chain_without_server_name(self) -> None:
+        # The chain is verified against one of the certificate's own names.
+        for desc, alternative_names in [
+            ("DNS name", ["example.com"]),
+            ("wildcard", ["*.example.com"]),
+            ("IP address", ["192.0.2.1"]),
+            ("name cryptography refuses first", ["bad_name.example.com", "::1"]),
+        ]:
+            with self.subTest(desc):
+                certificate, _ = generate_ec_certificate(
+                    alternative_names=alternative_names, common_name="example.com"
+                )
+                self._verify(certificate)
+
+    def test_verify_certificate_chain_without_server_name_and_names(self) -> None:
+        for desc, alternative_names in [
+            ("no subjectAltName", []),
+            ("only a name cryptography refuses", ["bad_name.example.com"]),
+        ]:
+            with self.subTest(desc):
+                certificate, _ = generate_ec_certificate(
+                    alternative_names=alternative_names, common_name="example.com"
+                )
+                self.assertVerifyFails(
+                    certificate,
+                    tls.AlertBadCertificate(
+                        "Certificate has no name to verify it against"
+                    ),
+                )
+
+    def test_verify_certificate_chain_without_server_name_malformed_extension(
+        self,
+    ) -> None:
+        certificate, _ = generate_ec_certificate(
+            alternative_names=[],
+            common_name="example.com",
+            extensions=[
+                x509.UnrecognizedExtension(
+                    x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME, bytes.fromhex("ffff")
+                )
+            ],
+        )
+
+        self.assertVerifyFails(
+            certificate,
+            tls.AlertBadCertificate("Certificate extensions could not be parsed"),
+        )
 
     def test_verify_dates(self) -> None:
         certificate, _ = generate_ec_certificate(
@@ -2859,7 +2957,9 @@ class VerifyCertificateTest(TestCase):
         self.assertVerifyFails(
             certificate,
             tls.AlertBadCertificate(
-                "Certificate does not contain any `subjectAltName`s."
+                "validation failed: missing required extension: leaf server "
+                "certificate has no subjectAltName (encountered processing "
+                "<Certificate(subject=<Name(CN=example.com)>, ...)>)"
             ),
             server_name="example.com",
         )
@@ -2883,7 +2983,10 @@ class VerifyCertificateTest(TestCase):
 
         self.assertVerifyFails(
             duplicate,
-            tls.AlertBadCertificate("Certificate extensions could not be parsed"),
+            tls.AlertBadCertificate(
+                "validation failed: invalid extension: "
+                "subjectAltName (2.5.29.17): duplicate extension"
+            ),
             server_name="example.com",
             trusted=certificate,
         )
@@ -2903,18 +3006,26 @@ class VerifyCertificateTest(TestCase):
 
         self.assertVerifyFails(
             certificate,
-            tls.AlertBadCertificate("Invalid DNS pattern b'a\\x00b'."),
+            tls.AlertBadCertificate(
+                "validation failed: leaf certificate has no matching "
+                "subjectAltName for example.com (encountered processing "
+                "<Certificate(subject=<Name(CN=example.com)>, ...)>)"
+            ),
             server_name="example.com",
         )
 
     def test_verify_subject_with_malformed_extension(self) -> None:
-        # The certificate is only rejected once its extensions are accessed.
-        for desc, value in [
-            ("invalid DER", "ffff"),
+        no_match = "leaf certificate has no matching subjectAltName for example.com"
+        for desc, value, reason in [
+            (
+                "invalid DER",
+                "ffff",
+                "ASN.1 parsing error: short data (needed at least 1 additional bytes)",
+            ),
             # cryptography does not support x400Address.
-            ("x400Address", "3002a300"),
+            ("x400Address", "3002a300", no_match),
             # A directoryName whose commonName is a BIT STRING.
-            ("directoryName", "3010a40e300c310a30080603550403030100"),
+            ("directoryName", "3010a40e300c310a30080603550403030100", no_match),
         ]:
             with self.subTest(desc):
                 certificate, _ = generate_ec_certificate(
@@ -2931,7 +3042,8 @@ class VerifyCertificateTest(TestCase):
                 self.assertVerifyFails(
                     certificate,
                     tls.AlertBadCertificate(
-                        "Certificate extensions could not be parsed"
+                        f"validation failed: {reason} (encountered processing "
+                        "<Certificate(subject=<Name(CN=example.com)>, ...)>)"
                     ),
                     server_name="example.com",
                 )
@@ -2950,9 +3062,9 @@ class VerifyCertificateTest(TestCase):
         self.assertVerifyFails(
             certificate,
             tls.AlertBadCertificate(
-                "hostname 'acme.com' doesn't match either of "
-                "DNSPattern(pattern=b'*.example.com'), "
-                "DNSPattern(pattern=b'example.com')"
+                "validation failed: leaf certificate has no matching "
+                "subjectAltName for acme.com (encountered processing "
+                "<Certificate(subject=<Name(CN=example.com)>, ...)>)"
             ),
             server_name="acme.com",
         )
@@ -2970,8 +3082,9 @@ class VerifyCertificateTest(TestCase):
         self.assertVerifyFails(
             certificate,
             tls.AlertBadCertificate(
-                "hostname '8.8.8.8' doesn't match "
-                "IPAddressPattern(pattern=IPv4Address('1.2.3.4'))"
+                "validation failed: leaf certificate has no matching "
+                "subjectAltName for 8.8.8.8 (encountered processing "
+                "<Certificate(subject=<Name(CN=1.2.3.4)>, ...)>)"
             ),
             server_name="8.8.8.8",
         )
