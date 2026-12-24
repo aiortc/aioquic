@@ -509,6 +509,7 @@ class QuicConnection:
         self._local_next_stream_id_bidi = 0 if self._is_client else 1
         self._local_next_stream_id_uni = 2 if self._is_client else 3
         self._loss_at: float | None = None
+        self._manual_flow_control = False
         self._max_datagram_size = (
             configuration.max_datagram_size or SMALLEST_MAX_DATAGRAM_SIZE
         )
@@ -649,6 +650,41 @@ class QuicConnection:
     @property
     def original_destination_connection_id(self) -> bytes:
         return self._original_destination_connection_id
+
+    def acknowledge_stream_data(self, stream_id: int, size: int) -> None:
+        """
+        Inform the connection that the stream's owner has processed some received
+        data, so that its flow control credit can be handed back to the peer.
+
+        This method requires manual flow control, see
+        :meth:`enable_manual_flow_control`. Every byte of
+        :class:`~aioquic.quic.events.StreamDataReceived` events must be
+        acknowledged, including on streams which were reset or have finished,
+        otherwise the connection runs out of credit.
+
+        .. aioquic_transmit::
+
+        :param stream_id: The stream's ID.
+        :param size: The number of bytes processed.
+        :raises ~aioquic.quic.exceptions.OutOfRangeError:
+            If the stream ID is out of range or the size is negative.
+        :raises ~aioquic.quic.exceptions.ConnectionStateError:
+            If manual flow control is not enabled.
+        """
+        validate_stream_id(stream_id)
+        if size < 0:
+            raise OutOfRangeError("Size must not be negative")
+        if not self._manual_flow_control:
+            raise ConnectionStateError(
+                "Cannot acknowledge stream data without manual flow control"
+            )
+
+        # Once the stream is discarded, only the connection's credit remains.
+        stream = self._streams.get(stream_id)
+        if stream is not None:
+            stream.max_stream_data_local_consumed += size
+            self._queue_stream(stream)
+        self._local_max_data_consumed += size
 
     def can_send_stream_data(self, stream_id: int) -> bool:
         """
@@ -858,6 +894,29 @@ class QuicConnection:
         while 1 + size_uint_var(size) + size > max_frame_size:
             size -= 1
         return size
+
+    def enable_manual_flow_control(self) -> None:
+        """
+        Extend flow control credit only for received data which the stream's owner
+        acknowledges with :meth:`acknowledge_stream_data`.
+
+        By default, credit is extended as soon as data is delivered in a
+        :class:`~aioquic.quic.events.StreamDataReceived` event. With manual flow
+        control, the owner can leave the peer without credit until it has processed
+        the data.
+        """
+        if self._manual_flow_control:
+            return
+        self._manual_flow_control = True
+
+        for stream in self._streams.values():
+            stream.max_stream_data_local_consumed = stream.receiver.starting_offset()
+        for event in self._events:
+            if isinstance(event, events.StreamDataReceived):
+                stream = self._streams.get(event.stream_id)
+                if stream is not None:
+                    stream.max_stream_data_local_consumed -= len(event.data)
+                self._local_max_data_consumed -= len(event.data)
 
     def get_next_available_stream_id(self, is_unidirectional: bool = False) -> int:
         """
@@ -3367,7 +3426,8 @@ class QuicConnection:
             )
         if event is not None:
             self._events.append(event)
-            self._local_max_data_consumed += len(event.data)
+            if not self._manual_flow_control:
+                self._local_max_data_consumed += len(event.data)
 
         pending_reset_event = stream.receiver.get_pending_reset_event()
         if pending_reset_event is not None:
@@ -4880,8 +4940,9 @@ class QuicConnection:
         """
         Raise MAX_DATA or MAX_STREAMS if needed.
         """
-        # Credit follows the data delivered to the application, not the highest
-        # offset received (RFC 9000 section 4.1).
+        # Credit follows the data delivered to the application, or acknowledged by
+        # it under manual flow control, not the highest offset received (RFC 9000
+        # section 4.1).
         max_data = self._local_max_data
         consumed = self._local_max_data_consumed
         if (max_data.value - consumed) * 2 < self._local_max_data_window:
@@ -5233,9 +5294,13 @@ class QuicConnection:
         if stream.receiver.final_size is not None:
             return
 
-        # Credit follows the data delivered to the application, not the highest
-        # offset received (RFC 9000 section 4.1).
-        consumed = stream.receiver.starting_offset()
+        # Credit follows the data delivered to the application, or acknowledged by
+        # it under manual flow control, not the highest offset received (RFC 9000
+        # section 4.1).
+        if self._manual_flow_control:
+            consumed = stream.max_stream_data_local_consumed
+        else:
+            consumed = stream.receiver.starting_offset()
         if (
             stream.max_stream_data_local
             and (stream.max_stream_data_local - consumed) * 2

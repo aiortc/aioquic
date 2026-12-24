@@ -4781,6 +4781,109 @@ class QuicConnectionTest(QuicConnectionTestCase):
             self.assertEqual(type(server.next_event()), events.ConnectionIdIssued)
         self.assertIsNone(server.next_event())
 
+    def test_acknowledge_stream_data(self) -> None:
+        with client_and_server(
+            client_options={"max_data": 1000, "max_stream_data": 1000}
+        ) as (client, server):
+            client.enable_manual_flow_control()
+
+            # Server sends more data than the client's credit.
+            stream_id = server.get_next_available_stream_id()
+            server.send_stream_data(stream_id, b"Z" * 3000)
+            roundtrip_until_done(server, client)
+
+            # Client does not raise its limits for data it did not acknowledge.
+            stream = client._streams[stream_id]
+            self.assertEqual(stream.receiver.starting_offset(), 1000)
+            self.assertEqual(client._local_max_data.value, 1000)
+            self.assertEqual(stream.max_stream_data_local, 1000)
+
+            # Client acknowledges half of the data, which is not enough to raise its
+            # limits.
+            client.acknowledge_stream_data(stream_id, 500)
+            self.assertEqual(roundtrip(client, server), (0, 0))
+            self.assertEqual(client._local_max_data.value, 1000)
+            self.assertEqual(stream.max_stream_data_local, 1000)
+
+            # Client acknowledges one more byte and raises its limits.
+            client.acknowledge_stream_data(stream_id, 1)
+            roundtrip_until_done(client, server)
+            self.assertEqual(stream.receiver.starting_offset(), 2501)
+            self.assertEqual(client._local_max_data.value, 2501)
+            self.assertEqual(stream.max_stream_data_local, 2501)
+
+    def test_acknowledge_stream_data_after_reset(self) -> None:
+        stream_id = 1
+        with client_and_server() as (client, server):
+            client.enable_manual_flow_control()
+
+            # Client receives 8 bytes, then a reset with a final size of 16.
+            client._handle_stream_frame(
+                client_receive_context(client),
+                QuicFrameType.STREAM_BASE | 6,
+                Buffer(
+                    data=encode_uint_var(stream_id)
+                    + encode_uint_var(0)
+                    + encode_uint_var(8)
+                    + b"01234567"
+                ),
+            )
+            client._handle_reset_stream_frame(
+                client_receive_context(client),
+                QuicFrameType.RESET_STREAM,
+                Buffer(
+                    data=encode_uint_var(stream_id)
+                    + encode_uint_var(QuicErrorCode.NO_ERROR)
+                    + encode_uint_var(16)
+                ),
+            )
+
+            # The reset credits the data which was never delivered.
+            self.assertEqual(client._local_max_data_consumed, 8)
+
+            # The delivered data is credited once acknowledged.
+            client.acknowledge_stream_data(stream_id, 8)
+            self.assertEqual(client._local_max_data_consumed, 16)
+
+    def test_acknowledge_stream_data_discarded_stream(self) -> None:
+        with client_and_server() as (client, server):
+            client.enable_manual_flow_control()
+
+            # Server sends a whole stream, which the client then discards.
+            stream_id = server.get_next_available_stream_id(is_unidirectional=True)
+            server.send_stream_data(stream_id, b"hello", end_stream=True)
+            roundtrip(server, client)
+            self.assertNotIn(stream_id, client._streams)
+            self.assertEqual(client._local_max_data_consumed, 0)
+
+            # The stream's data still credits the connection once acknowledged.
+            client.acknowledge_stream_data(stream_id, 5)
+            self.assertEqual(client._local_max_data_consumed, 5)
+
+    def test_acknowledge_stream_data_invalid(self) -> None:
+        with client_and_server() as (client, server):
+            stream_id = server.get_next_available_stream_id()
+            server.send_stream_data(stream_id, b"hello")
+            roundtrip(server, client)
+            consume_events(client)
+
+            with self.assertRaisesMessage(
+                ConnectionStateError,
+                "Cannot acknowledge stream data without manual flow control",
+            ):
+                client.acknowledge_stream_data(stream_id, 5)
+
+            client.enable_manual_flow_control()
+            for bad_stream_id in (-1, UINT_VAR_MAX + 1):
+                with self.subTest(stream_id=bad_stream_id):
+                    with self.assertRaisesMessage(
+                        OutOfRangeError, "Stream ID must be between 0 and 2^62 - 1"
+                    ):
+                        client.acknowledge_stream_data(bad_stream_id, 0)
+            with self.assertRaisesMessage(OutOfRangeError, "Size must not be negative"):
+                client.acknowledge_stream_data(stream_id, -1)
+            self.assertEqual(client._local_max_data_consumed, 5)
+
     def test_can_send_stream_data(self) -> None:
         with client_and_server() as (client, server):
             # Data can be sent on our streams not created yet, but not on the
@@ -7456,6 +7559,36 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 cm.exception.reason_phrase, "Too many gaps in received data"
             )
             self.assertEqual(len(stream.receiver._ranges), 65)
+
+    def test_enable_manual_flow_control_with_queued_events(self) -> None:
+        with client_and_server() as (client, server):
+            # Client retrieves the data, which is credited automatically.
+            bidi_stream_id = server.get_next_available_stream_id()
+            server.send_stream_data(bidi_stream_id, b"01234567")
+            roundtrip(server, client)
+            consume_events(client)
+            self.assertEqual(client._local_max_data_consumed, 8)
+
+            # Client receives more data, including a whole stream which it then
+            # discards, but does not retrieve it.
+            uni_stream_id = server.get_next_available_stream_id(is_unidirectional=True)
+            server.send_stream_data(bidi_stream_id, b"89ab")
+            server.send_stream_data(uni_stream_id, b"hey", end_stream=True)
+            roundtrip(server, client)
+            self.assertNotIn(uni_stream_id, client._streams)
+            self.assertEqual(client._local_max_data_consumed, 15)
+
+            # Data which was not retrieved is left to acknowledge.
+            client.enable_manual_flow_control()
+            client.enable_manual_flow_control()
+            stream = client._streams[bidi_stream_id]
+            self.assertEqual(stream.max_stream_data_local_consumed, 8)
+            self.assertEqual(client._local_max_data_consumed, 8)
+
+            client.acknowledge_stream_data(bidi_stream_id, 4)
+            client.acknowledge_stream_data(uni_stream_id, 3)
+            self.assertEqual(stream.max_stream_data_local_consumed, 12)
+            self.assertEqual(client._local_max_data_consumed, 15)
 
     def test_excessive_crypto_buffering(self) -> None:
         with client_and_server() as (client, server):
