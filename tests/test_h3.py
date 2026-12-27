@@ -1443,7 +1443,7 @@ class H3ConnectionTest(TestCase):
                 closed(quic_client),
                 (
                     ErrorCode.H3_CLOSED_CRITICAL_STREAM,
-                    "Closing control stream is not allowed",
+                    "Closing a critical stream is not allowed",
                 ),
             )
 
@@ -1847,6 +1847,34 @@ class H3ConnectionTest(TestCase):
                 ),
             )
 
+    def test_handle_qpack_decoder_stream_close(self) -> None:
+        """
+        Closing the QPACK decoder stream is not allowed.
+        """
+        with h3_client_and_server() as (quic_client, quic_server):
+            h3_client = H3Connection(quic_client)
+
+            h3_client.handle_event(
+                StreamDataReceived(
+                    stream_id=11,
+                    data=encode_uint_var(StreamType.QPACK_DECODER),
+                    end_stream=False,
+                )
+            )
+            self.assertIsNone(closed(quic_client))
+
+            # Receive unexpected FIN.
+            h3_client.handle_event(
+                StreamDataReceived(stream_id=11, data=b"", end_stream=True)
+            )
+            self.assertEqual(
+                closed(quic_client),
+                (
+                    ErrorCode.H3_CLOSED_CRITICAL_STREAM,
+                    "Closing a critical stream is not allowed",
+                ),
+            )
+
     def test_handle_qpack_decoder_stream_error(self) -> None:
         """
         Receiving garbage on the QPACK decoder stream triggers an exception.
@@ -1968,6 +1996,34 @@ class H3ConnectionTest(TestCase):
                 (
                     ErrorCode.H3_STREAM_CREATION_ERROR,
                     "Only one QPACK encoder stream is allowed",
+                ),
+            )
+
+    def test_handle_qpack_encoder_stream_close(self) -> None:
+        """
+        Closing the QPACK encoder stream is not allowed.
+        """
+        with h3_client_and_server() as (quic_client, quic_server):
+            h3_client = H3Connection(quic_client)
+
+            h3_client.handle_event(
+                StreamDataReceived(
+                    stream_id=7,
+                    data=encode_uint_var(StreamType.QPACK_ENCODER),
+                    end_stream=False,
+                )
+            )
+            self.assertIsNone(closed(quic_client))
+
+            # Receive unexpected FIN.
+            h3_client.handle_event(
+                StreamDataReceived(stream_id=7, data=b"", end_stream=True)
+            )
+            self.assertEqual(
+                closed(quic_client),
+                (
+                    ErrorCode.H3_CLOSED_CRITICAL_STREAM,
+                    "Closing a critical stream is not allowed",
                 ),
             )
 
