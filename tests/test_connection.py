@@ -319,6 +319,15 @@ def sequence_numbers(connection_ids: Iterable[QuicConnectionId]) -> list[int]:
     return list(map(lambda x: x.sequence_number, connection_ids))
 
 
+def stateless_reset(
+    connection_id: QuicConnectionId, header: bytes = b"\x40" + bytes(8)
+) -> bytes:
+    """
+    Return a Stateless Reset for a connection ID issued by the sender.
+    """
+    return header + os.urandom(16) + connection_id.stateless_reset_token
+
+
 def transport_parameters_extensions(
     parameters: QuicTransportParameters,
 ) -> list[tls.Extension]:
@@ -4350,6 +4359,50 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             self.assertEqual(len(server._network_paths[1].remote_challenges), 1)
             self.assertEqual(self.path_challenges(server), [])
 
+    def test_receive_stateless_reset(self) -> None:
+        """
+        Check the client enters the draining period when it receives a Stateless
+        Reset, and sends nothing more (RFC 9000 section 10.3.1).
+        """
+        with client_and_server(handshake=False) as (client, server):
+            self.watch_timers(client, server)
+            now = self.handshake(client, server, now=0.0)
+            self.watch_timers(client)
+
+            # Client sends some data.
+            client.send_stream_data(0, b"01234567")
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [39])
+            self.assertSentPackets(client, [0, 0, 2])
+
+            # Server has lost its state, sends a Stateless Reset.
+            now = self.advance_by_tick(now)
+            datagram = stateless_reset(server._host_cids[0])
+
+            # Client receives the Stateless Reset, sends nothing.
+            now = self.advance_by_tick(now)
+            client.receive_datagram(datagram, SERVER_ADDR, now=now)
+            self.assertEqual(client._state, QuicConnectionState.DRAINING)
+            self.assertEqual(client.datagrams_to_send(now=now), [])
+            self.assertAlmostEqual(client.get_timer(), 1.275)
+            self.assertEvents(client, [])
+
+            # Client's draining period ends.
+            now = self.advance_to_timer(now, client)
+            client.handle_timer(now=now)
+            self.assertEqual(client.datagrams_to_send(now=now), [])
+            self.assertIsNone(client.get_timer())
+            self.assertEventsEqual(
+                client,
+                [
+                    events.ConnectionTerminated(
+                        error_code=QuicErrorCode.INTERNAL_ERROR,
+                        frame_type=QuicFrameType.PADDING,
+                        reason_phrase="Stateless reset",
+                    )
+                ],
+            )
+
     def test_send_fin_without_data_after_full_packet(self) -> None:
         """
         Check a FIN without data which finds the packet full is sent in the
@@ -7017,6 +7070,133 @@ class QuicConnectionTest(QuicConnectionTestCase):
                 server.receive_datagram(delayed[0], CLIENT_ADDR, now=time.time())
             self.assertEqual(server.host_cid, current_cid)
             self.assertEqual(drop(server), 0)
+
+    def test_receive_datagram_stateless_reset(self) -> None:
+        """
+        Any datagram ending in the token is a Stateless Reset, whatever comes
+        before it (RFC 9000 section 10.3).
+        """
+        for name, header in [
+            ("unknown connection ID", b"\x40" + bytes(8)),
+            ("known connection ID", None),
+            ("fixed bit is zero", b"\x00" + bytes(8)),
+            ("long header", b"\xc0\x1a\x2a\x3a\x4a" + bytes(2)),
+        ]:
+            with (
+                self.subTest(name=name),
+                client_and_server() as (client, server),
+            ):
+                if header is None:
+                    header = b"\x40" + client.host_cid
+                with self.assertPacketsDropped(client, []):
+                    client.receive_datagram(
+                        stateless_reset(server._host_cids[0], header=header),
+                        SERVER_ADDR,
+                        now=time.time(),
+                    )
+                self.assertEqual(client._state, QuicConnectionState.DRAINING)
+
+    def test_receive_datagram_stateless_reset_after_close(self) -> None:
+        """
+        A Stateless Reset prevents sending a CONNECTION_CLOSE, but the application
+        is still told about its own reason for closing.
+        """
+        with client_and_server() as (client, server):
+            consume_events(client)
+            client.close(reason_phrase="Goodbye")
+            client.receive_datagram(
+                stateless_reset(server._host_cids[0]), SERVER_ADDR, now=time.time()
+            )
+            self.assertEqual(drop(client), 0)
+
+            client.handle_timer(now=client.get_timer())
+            self.assertEventsEqual(
+                client,
+                [
+                    events.ConnectionTerminated(
+                        error_code=QuicErrorCode.NO_ERROR,
+                        frame_type=None,
+                        reason_phrase="Goodbye",
+                    )
+                ],
+            )
+
+    def test_receive_datagram_stateless_reset_as_server(self) -> None:
+        """
+        A server knows the tokens of the connection IDs which the client issued in
+        NEW_CONNECTION_ID frames.
+        """
+        with client_and_server() as (client, server):
+            server.change_connection_id()
+            self.assertEqual(server._peer_cid.sequence_number, 1)
+            server.receive_datagram(
+                stateless_reset(client._host_cids[1]), CLIENT_ADDR, now=time.time()
+            )
+            self.assertEqual(server._state, QuicConnectionState.DRAINING)
+
+    def test_receive_datagram_stateless_reset_connection_id_not_in_use(self) -> None:
+        """
+        The tokens of connection IDs which are unused or retired must not be
+        checked (RFC 9000 section 10.3.1).
+        """
+        with client_and_server() as (client, server):
+            retired, current, unused = server._host_cids[:3]
+            client.change_connection_id()
+            self.assertEqual(client._peer_cid.cid, current.cid)
+
+            for connection_id in (retired, unused):
+                with self.assertPacketsDropped(client, ["connection_unknown"]):
+                    client.receive_datagram(
+                        stateless_reset(connection_id), SERVER_ADDR, now=time.time()
+                    )
+                self.assertEqual(client._state, QuicConnectionState.CONNECTED)
+
+            client.receive_datagram(
+                stateless_reset(current), SERVER_ADDR, now=time.time()
+            )
+            self.assertEqual(client._state, QuicConnectionState.DRAINING)
+
+    def test_receive_datagram_stateless_reset_preferred_address(self) -> None:
+        """
+        A token is only valid for the server address to which the client sent using
+        its connection ID (RFC 9000 section 10.3.1).
+        """
+        with client_and_server(
+            handshake=False, server_patch=advertise_preferred_address
+        ) as (client, server):
+            client.connect(SERVER_ADDR, now=time.time())
+            while not client._handshake_confirmed:
+                roundtrip(client, server)
+            original, preferred = server._host_cids[:2]
+
+            # The client probes the preferred address.
+            client.datagrams_to_send(now=time.time())
+            self.assertEqual(client._network_paths[1].addr, SERVER_PREFERRED_ADDR)
+
+            for connection_id, addr in (
+                (original, SERVER_PREFERRED_ADDR),
+                (preferred, SERVER_ADDR),
+            ):
+                client.receive_datagram(
+                    stateless_reset(connection_id), addr, now=time.time()
+                )
+                self.assertEqual(client._state, QuicConnectionState.CONNECTED)
+
+            client.receive_datagram(
+                stateless_reset(preferred), SERVER_PREFERRED_ADDR, now=time.time()
+            )
+            self.assertEqual(client._state, QuicConnectionState.DRAINING)
+
+    def test_receive_datagram_stateless_reset_unknown_token(self) -> None:
+        """
+        An empty datagram is not a Stateless Reset when the server's token is not
+        known yet.
+        """
+        client = create_standalone_client(self)
+        self.assertEqual(client._peer_cid.stateless_reset_token, b"")
+
+        client.receive_datagram(b"", SERVER_ADDR, now=time.time())
+        self.assertEqual(client._state, QuicConnectionState.FIRSTFLIGHT)
 
     def test_receive_datagram_unknown_server_address(self) -> None:
         with client_and_server() as (client, server):

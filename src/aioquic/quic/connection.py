@@ -1,3 +1,4 @@
+import hmac
 import ipaddress
 import logging
 import math
@@ -1076,6 +1077,10 @@ class QuicConnection:
         network_path = self._find_network_path(addr)
         if not network_path.is_validated:
             network_path.bytes_received += payload_length
+
+        if self._is_stateless_reset(data, network_path):
+            self._receive_stateless_reset(payload_length=payload_length, now=now)
+            return
 
         # For servers, arm the idle timeout on the first datagram and limit the
         # time the client has to complete the handshake (RFC 9000 section 21.6).
@@ -3440,6 +3445,29 @@ class QuicConnection:
             and self._loss.get_loss_detection_time(amplification_limited=False) is None
         )
 
+    def _is_stateless_reset(self, data: bytes, network_path: QuicNetworkPath) -> bool:
+        """
+        Check whether a datagram ends with the stateless reset token of the peer
+        connection ID in use on a network path.
+
+        https://datatracker.ietf.org/doc/html/rfc9000#section-10.3.1
+        """
+        # The active path uses the current connection ID, the others may have one
+        # reserved for them. Servers have no path until the first INITIAL packet.
+        if self._network_paths and network_path is self._network_paths[0]:
+            connection_id: QuicConnectionId | None = self._peer_cid
+        else:
+            connection_id = network_path.peer_cid
+
+        # Without a token, an empty datagram would match.
+        if connection_id is None or not connection_id.stateless_reset_token:
+            return False
+
+        # The comparison must not leak the token through its timing.
+        return hmac.compare_digest(
+            data[-STATELESS_RESET_TOKEN_SIZE:], connection_id.stateless_reset_token
+        )
+
     def _log_key_retired(self, key_type: str, trigger: str) -> None:
         """
         Log a key retirement.
@@ -3790,6 +3818,30 @@ class QuicConnection:
                         "raw": {"length": header.packet_length},
                     },
                 )
+
+    def _receive_stateless_reset(self, payload_length: int, now: float) -> None:
+        """
+        Handle a Stateless Reset, which the peer sends when it has lost the state
+        of the connection.
+        """
+        if self._quic_logger is not None:
+            self._quic_logger.log_event(
+                name="quic:packet_received",
+                data={
+                    "frames": [],
+                    "header": {"packet_type": "stateless_reset"},
+                    "raw": {"length": payload_length},
+                },
+            )
+
+        self._logger.info("Stateless reset received")
+        if self._close_event is None:
+            self._close_event = events.ConnectionTerminated(
+                error_code=QuicErrorCode.INTERNAL_ERROR,
+                frame_type=QuicFrameType.PADDING,
+                reason_phrase="Stateless reset",
+            )
+        self._close_begin(is_initiator=False, now=now)
 
     def _receive_version_negotiation_packet(
         self, header: QuicHeader, now: float
