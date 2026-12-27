@@ -1823,9 +1823,6 @@ class H3Connection:
                 )
 
             if stream.stream_type == StreamType.CONTROL:
-                if stream_ended:
-                    raise ClosedCriticalStream("Closing control stream is not allowed")
-
                 # fetch next frame header
                 if stream.frame_size is None:
                     try:
@@ -1917,6 +1914,15 @@ class H3Connection:
                 # unknown stream type, discard data
                 buf.seek(buf.capacity)
                 consumed = buf.tell()
+
+        # Neither the control stream (RFC 9114 section 6.2.1) nor the QPACK
+        # streams (RFC 9204 section 4.2) can be closed.
+        if stream_ended and stream.stream_type in (
+            StreamType.CONTROL,
+            StreamType.QPACK_DECODER,
+            StreamType.QPACK_ENCODER,
+        ):
+            raise ClosedCriticalStream("Closing a critical stream is not allowed")
 
         # remove processed data from buffer
         stream.buffer = stream.buffer[consumed:]
