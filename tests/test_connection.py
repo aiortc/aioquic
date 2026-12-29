@@ -7684,6 +7684,48 @@ class QuicConnectionTest(QuicConnectionTestCase):
             ),
         )
 
+    def test_handle_crypto_frame_new_session_ticket_in_initial(self) -> None:
+        ticket_store = SessionTicketStore()
+        with client_and_server(
+            client_kwargs={"session_ticket_handler": ticket_store.add},
+            handshake=False,
+        ) as (client, server):
+            client.connect(SERVER_ADDR, now=time.time())
+            transfer(client, server)
+
+            # The datagram which completes the client's handshake ends with an
+            # Initial packet containing a NEW_SESSION_TICKET.
+            buf = BufferWriter()
+            tls.push_new_session_ticket(
+                buf, tls.NewSessionTicket(ticket_lifetime=86400, ticket=bytes(64))
+            )
+            initial = server._crypto_streams[tls.Epoch.INITIAL].sender
+            datagrams = [x[0] for x in server.datagrams_to_send(now=time.time())]
+            datagrams.append(
+                crypto_datagram(
+                    data=bytes(buf),
+                    host_cid=server.host_cid,
+                    is_client=False,
+                    offset=len(initial._buffer),
+                    original_destination_connection_id=(
+                        client.original_destination_connection_id
+                    ),
+                    packet_number=10,
+                    peer_cid=client.host_cid,
+                )
+            )
+            client.receive_datagram(b"".join(datagrams), SERVER_ADDR, now=time.time())
+
+            self.assertEqual(
+                client._close_event,
+                events.ConnectionTerminated(
+                    error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                    frame_type=QuicFrameType.CRYPTO,
+                    reason_phrase="New CRYPTO data at an unexpected encryption level",
+                ),
+            )
+            self.assertEqual(ticket_store.tickets, {})
+
     def test_handle_crypto_frame_over_largest_offset(self) -> None:
         with client_and_server() as (client, server):
             # client receives offset + length > 2^62 - 1
