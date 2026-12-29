@@ -468,6 +468,7 @@ class QuicConnection:
         self._crypto_frame_type: int | None = None
         self._crypto_packet_time = 0.0
         self._crypto_packet_version: int | None = None
+        self._crypto_receive_epoch = tls.Epoch.INITIAL
         self._crypto_retransmitted = False
         self._crypto_streams: dict[tls.Epoch, QuicStream] = {}
         self._events: deque[events.QuicEvent] = deque()
@@ -2647,6 +2648,16 @@ class QuicConnection:
 
         stream = self._crypto_streams[context.epoch]
         pending = offset + length - stream.receiver.starting_offset()
+
+        # Encryption levels other than the one TLS reads from can only carry
+        # data which was already received (RFC 9001 section 4.1.3).
+        if pending > 0 and context.epoch != self._crypto_receive_epoch:
+            raise QuicConnectionError(
+                error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                frame_type=frame_type,
+                reason_phrase="New CRYPTO data at an unexpected encryption level",
+            )
+
         if pending > MAX_PENDING_CRYPTO:
             raise QuicConnectionError(
                 error_code=QuicErrorCode.CRYPTO_BUFFER_EXCEEDED,
@@ -4578,6 +4589,23 @@ class QuicConnection:
                 )
                 self._pending_server_transport_parameters = None
         else:
+            # TLS now reads from this encryption level, and must have consumed all
+            # the data from the previous one (RFC 9001 section 4.1.3). There are no
+            # CRYPTO frames in 0-RTT packets.
+            if epoch != tls.Epoch.ZERO_RTT:
+                receiver = self._crypto_streams[self._crypto_receive_epoch].receiver
+                if (
+                    self.tls.has_unprocessed_data
+                    or receiver.highest_offset > receiver.starting_offset()
+                ):
+                    raise QuicConnectionError(
+                        error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                        frame_type=self._crypto_frame_type,
+                        reason_phrase="CRYPTO data left at the previous "
+                        "encryption level",
+                    )
+                self._crypto_receive_epoch = epoch
+
             crypto.recv.setup(
                 cipher_suite=cipher_suite, secret=secret, version=self._version
             )

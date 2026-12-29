@@ -1611,6 +1611,14 @@ class Context:
             self.state = State.SERVER_EXPECT_CLIENT_HELLO
 
     @property
+    def has_unprocessed_data(self) -> bool:
+        """
+        Returns True if data was received beyond the message being processed, or
+        the last one which was.
+        """
+        return bool(self._receive_buffer)
+
+    @property
     def hello_retry_requested(self) -> bool:
         """
         Returns True if the server asked for another ClientHello with a

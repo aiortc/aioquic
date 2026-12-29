@@ -197,6 +197,42 @@ def create_standalone_server(
     return server
 
 
+def crypto_datagram(
+    *,
+    data: bytes,
+    host_cid: bytes = bytes([1] * 8),
+    is_client: bool,
+    offset: int = 0,
+    original_destination_connection_id: bytes = bytes(8),
+    packet_number: int = 0,
+    peer_cid: bytes = bytes(8),
+) -> bytes:
+    """
+    Return a datagram with a CRYPTO frame in an Initial packet.
+    """
+    crypto = CryptoPair()
+    crypto.setup_initial(
+        original_destination_connection_id,
+        is_client=is_client,
+        version=QuicProtocolVersion.VERSION_1,
+    )
+    builder = QuicPacketBuilder(
+        host_cid=host_cid,
+        is_client=is_client,
+        max_datagram_size=SMALLEST_MAX_DATAGRAM_SIZE,
+        packet_number=packet_number,
+        peer_cid=peer_cid,
+        version=QuicProtocolVersion.VERSION_1,
+    )
+    builder.start_packet(QuicPacketType.INITIAL, crypto)
+    buf = builder.start_frame(QuicFrameType.CRYPTO)
+    buf.push_uint_var(offset)
+    buf.push_uint_var(len(data))
+    buf.push_bytes(data)
+    (datagram,) = builder.flush()[0]
+    return datagram
+
+
 def datagram_sizes(items: list[tuple[bytes, NetworkAddress]]) -> list[int]:
     return [len(x[0]) for x in items]
 
@@ -7561,29 +7597,81 @@ class QuicConnectionTest(QuicConnectionTestCase):
             ),
         )
 
+    def test_handle_crypto_frame_data_left_at_previous_level(self) -> None:
+        client = create_standalone_client(self)
+        client_hello = bytes(client._crypto_streams[tls.Epoch.INITIAL].sender._buffer)
+
+        for name, frames in (
+            ("incomplete message", [(0, client_hello + b"\x01")]),
+            ("complete message", [(0, client_hello + b"\x14\x00\x00\x00")]),
+            ("after a gap", [(len(client_hello) + 1, b"\x01"), (0, client_hello)]),
+        ):
+            with self.subTest(name=name):
+                server = create_standalone_server(self)
+                for packet_number, (offset, data) in enumerate(frames):
+                    server.receive_datagram(
+                        crypto_datagram(
+                            data=data,
+                            host_cid=client.host_cid,
+                            is_client=True,
+                            offset=offset,
+                            packet_number=packet_number,
+                        ),
+                        CLIENT_ADDR,
+                        now=time.time(),
+                    )
+
+                self.assertEqual(
+                    server._close_event,
+                    events.ConnectionTerminated(
+                        error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                        frame_type=QuicFrameType.CRYPTO,
+                        reason_phrase="CRYPTO data left at the previous "
+                        "encryption level",
+                    ),
+                )
+
+    def test_handle_crypto_frame_finished_in_initial(self) -> None:
+        with client_and_server(handshake=False) as (client, server):
+            client.connect(SERVER_ADDR, now=time.time())
+            self.assertEqual(roundtrip(client, server), (1, 2))
+
+            # The client sends its FINISHED in an Initial packet.
+            initial = server._crypto_streams[tls.Epoch.INITIAL].receiver
+            handshake = client._crypto_streams[tls.Epoch.HANDSHAKE].sender
+            server.receive_datagram(
+                crypto_datagram(
+                    data=bytes(handshake._buffer),
+                    is_client=True,
+                    offset=initial.starting_offset(),
+                    original_destination_connection_id=(
+                        client.original_destination_connection_id
+                    ),
+                    packet_number=10,
+                    peer_cid=server.host_cid,
+                ),
+                CLIENT_ADDR,
+                now=time.time(),
+            )
+
+            self.assertEqual(
+                server._close_event,
+                events.ConnectionTerminated(
+                    error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                    frame_type=QuicFrameType.CRYPTO,
+                    reason_phrase="New CRYPTO data at an unexpected encryption level",
+                ),
+            )
+            self.assertFalse(server._handshake_complete)
+
     def test_handle_crypto_frame_message_too_large(self) -> None:
         server = create_standalone_server(self)
-        crypto = CryptoPair()
-        crypto.setup_initial(
-            bytes(8), is_client=True, version=QuicProtocolVersion.VERSION_1
-        )
 
         # The client's first CRYPTO frame starts a 16 MiB ClientHello.
-        builder = QuicPacketBuilder(
-            host_cid=bytes([1] * 8),
-            is_client=True,
-            max_datagram_size=SMALLEST_MAX_DATAGRAM_SIZE,
-            peer_cid=bytes(8),
-            version=QuicProtocolVersion.VERSION_1,
-        )
-        builder.start_packet(QuicPacketType.INITIAL, crypto)
         data = bytes([tls.HandshakeType.CLIENT_HELLO]) + b"\xff\xff\xff" + bytes(1000)
-        buf = builder.start_frame(QuicFrameType.CRYPTO)
-        buf.push_uint_var(0)
-        buf.push_uint_var(len(data))
-        buf.push_bytes(data)
-        for datagram in builder.flush()[0]:
-            server.receive_datagram(datagram, CLIENT_ADDR, now=time.time())
+        server.receive_datagram(
+            crypto_datagram(data=data, is_client=True), CLIENT_ADDR, now=time.time()
+        )
 
         # The server refuses it without waiting for the rest.
         self.assertEqual(
