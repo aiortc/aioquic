@@ -1,3 +1,6 @@
+from bisect import bisect_right
+from dataclasses import dataclass
+
 from . import events
 from .exceptions import StreamStateError
 from .packet import (
@@ -26,6 +29,20 @@ class TooManyRangesError(Exception):
     pass
 
 
+@dataclass(slots=True)
+class QuicStreamChunk:
+    """
+    Contiguous data received out of order.
+    """
+
+    start: int
+    data: bytearray
+
+    @property
+    def stop(self) -> int:
+        return self.start + len(self.data)
+
+
 class QuicStreamReceiver:
     """
     The receive part of a QUIC stream.
@@ -41,10 +58,10 @@ class QuicStreamReceiver:
         self.is_finished = not readable
         self.stop_pending = False
 
-        self._buffer = bytearray()
         self._buffer_start = 0  # the offset for the start of the buffer
+        # The data received out of order, sorted and without overlaps.
+        self._chunks: list[QuicStreamChunk] = []
         self._final_size: int | None = None
-        self._ranges = RangeSet()
         # The smallest reliable size received before the stream finished.
         self._reliable_size: int | None = None
         # Whether a RESET_STREAM_AT was received, which fixes the error code.
@@ -74,8 +91,7 @@ class QuicStreamReceiver:
             # We are done receiving, and data past the reliable size will never
             # be delivered.
             self.is_finished = True
-            self._buffer = bytearray()
-            self._ranges = RangeSet()
+            self._chunks = []
             assert self._reset_error_code is not None
             return events.StreamReset(
                 error_code=self._reset_error_code, stream_id=self._stream_id
@@ -96,9 +112,7 @@ class QuicStreamReceiver:
         """
         Handle a frame of received data.
         """
-        pos = frame.offset - self._buffer_start
-        count = len(frame.data)
-        frame_end = frame.offset + count
+        frame_end = frame.offset + len(frame.data)
 
         # we should receive no more data beyond FIN!
         if self._final_size is not None:
@@ -119,43 +133,26 @@ class QuicStreamReceiver:
         if self.is_finished:
             return None
 
-        # fast path: new in-order chunk
-        if pos == 0 and count and not self._buffer:
-            self._buffer_start += count
-            if frame.fin and self._reliable_size is None:
-                # all data up to the FIN has been received, we're done receiving
-                self.is_finished = True
-            return events.StreamDataReceived(
-                data=frame.data,
-                end_stream=frame.fin and self._reliable_size is None,
-                stream_id=self._stream_id,
-            )
+        if frame.offset == self._buffer_start and frame.data and not self._chunks:
+            # Fast path for data which arrives in order.
+            self._buffer_start = frame_end
+            data = frame.data
+        else:
+            # Discard data which was already delivered.
+            start = max(frame.offset, self._buffer_start)
+            data = frame.data[start - frame.offset :]
+            if data:
+                self._add_data(start, data)
+            data = self._pull_data()
 
-        # discard duplicate data
-        if pos < 0:
-            frame.data = frame.data[-pos:]
-            frame.offset -= pos
-            pos = 0
-            count = len(frame.data)
+            # Limit the out-of-order chunks a peer can make us track (RFC 9000
+            # section 21.7): at most 1024, and 64 plus one per KiB of buffered span.
+            if self._chunks:
+                span = self._chunks[-1].stop - self._buffer_start
+                if len(self._chunks) > min(1024, 64 + span // 1024):
+                    raise TooManyRangesError("Too many gaps in received data")
 
-        # marked received range
-        if frame_end > frame.offset:
-            self._ranges.add(frame.offset, frame_end)
-
-        # add new data
-        gap = pos - len(self._buffer)
-        if gap > 0:
-            self._buffer += bytearray(gap)
-        self._buffer[pos : pos + count] = frame.data
-
-        # return data from the front of the buffer
-        data = self._pull_data()
-
-        # Limit the out-of-order ranges a peer can make us track (RFC 9000
-        # section 21.7): at most 1024, and 64 plus one per KiB of buffered span.
-        if len(self._ranges) > min(1024, 64 + len(self._buffer) // 1024):
-            raise TooManyRangesError("Too many gaps in received data")
-
+        # The FIN may have arrived before the data.
         end_stream = (
             self._buffer_start == self._final_size and self._reliable_size is None
         )
@@ -226,23 +223,49 @@ class QuicStreamReceiver:
         self._stop_error_code = error_code
         self.stop_pending = True
 
+    def _add_data(self, start: int, data: bytes) -> None:
+        """
+        Store the parts of `data` which were not received yet.
+        """
+        # Extend the previous chunk if the data touches it, or add a new one.
+        index = bisect_right(self._chunks, start, key=lambda chunk: chunk.start)
+        if index and self._chunks[index - 1].stop >= start:
+            chunk = self._chunks[index - 1]
+            data = data[chunk.stop - start :]
+            if not data:
+                return
+        else:
+            chunk = QuicStreamChunk(start, bytearray())
+            self._chunks.insert(index, chunk)
+            index += 1
+
+        # Replace the chunks which the data covers, and stop at the next one.
+        stop = chunk.stop + len(data)
+        while index < len(self._chunks) and self._chunks[index].stop <= stop:
+            del self._chunks[index]
+        if index < len(self._chunks):
+            data = data[: self._chunks[index].start - chunk.stop]
+        chunk.data += data
+
+        # Merge the following chunks which are now touched, unless they are larger.
+        # Copying more data than this for each frame makes the cost quadratic.
+        while (
+            index < len(self._chunks)
+            and self._chunks[index].start == chunk.stop
+            and len(self._chunks[index].data) <= len(chunk.data)
+        ):
+            chunk.data += self._chunks.pop(index).data
+
     def _pull_data(self) -> bytes:
         """
-        Remove data from the front of the buffer.
+        Remove the data which can be delivered.
         """
-        try:
-            has_data_to_read = self._ranges.start == self._buffer_start
-        except IndexError:
-            has_data_to_read = False
-        if not has_data_to_read:
-            return b""
-
-        r = self._ranges.shift()
-        pos = r.stop - r.start
-        data = bytes(self._buffer[:pos])
-        del self._buffer[:pos]
-        self._buffer_start = r.stop
-        return data
+        parts = []
+        while self._chunks and self._chunks[0].start == self._buffer_start:
+            chunk = self._chunks.pop(0)
+            self._buffer_start = chunk.stop
+            parts.append(chunk.data)
+        return b"".join(parts)
 
 
 class QuicStreamSender:
