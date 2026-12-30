@@ -6,6 +6,7 @@ from aioquic.quic.stream import (
     ErrorCodeChangedError,
     FinalSizeError,
     QuicStream,
+    QuicStreamChunk,
     TooManyRangesError,
 )
 
@@ -15,16 +16,14 @@ from .utils import TestCase
 class QuicStreamTest(TestCase):
     def test_receiver_empty(self) -> None:
         stream = QuicStream(stream_id=0)
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 0)
 
         # empty
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"")), None
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 0)
 
     def test_receiver_ordered(self) -> None:
@@ -35,8 +34,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             StreamDataReceived(data=b"01234567", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 8)
         self.assertEqual(stream.receiver.highest_offset, 8)
         self.assertFalse(stream.receiver.is_finished)
@@ -46,8 +44,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345")),
             StreamDataReceived(data=b"89012345", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 16)
         self.assertEqual(stream.receiver.highest_offset, 16)
         self.assertFalse(stream.receiver.is_finished)
@@ -59,8 +56,7 @@ class QuicStreamTest(TestCase):
             ),
             StreamDataReceived(data=b"67890123", end_stream=True, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 24)
         self.assertEqual(stream.receiver.highest_offset, 24)
         self.assertTrue(stream.receiver.is_finished)
@@ -74,9 +70,8 @@ class QuicStreamTest(TestCase):
             None,
         )
         self.assertEqual(
-            bytes(stream.receiver._buffer), b"\x00\x00\x00\x00\x00\x00\x00\x0089012345"
+            stream.receiver._chunks, [QuicStreamChunk(8, bytearray(b"89012345"))]
         )
-        self.assertEqual(list(stream.receiver._ranges), [range(8, 16)])
         self.assertEqual(stream.receiver._buffer_start, 0)
         self.assertEqual(stream.receiver.highest_offset, 16)
 
@@ -85,10 +80,76 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             StreamDataReceived(data=b"0123456789012345", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 16)
         self.assertEqual(stream.receiver.highest_offset, 16)
+
+    def test_receiver_unordered_larger_following_chunk(self) -> None:
+        stream = QuicStream(stream_id=0)
+
+        # A chunk is not merged with a larger one, which would move its data.
+        stream.receiver.handle_frame(QuicStreamFrame(offset=4, data=b"456789"))
+        stream.receiver.handle_frame(QuicStreamFrame(offset=2, data=b"23"))
+        self.assertEqual(
+            stream.receiver._chunks,
+            [
+                QuicStreamChunk(2, bytearray(b"23")),
+                QuicStreamChunk(4, bytearray(b"456789")),
+            ],
+        )
+
+        # Both are delivered together.
+        self.assertEqual(
+            stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01")),
+            StreamDataReceived(data=b"0123456789", end_stream=False, stream_id=0),
+        )
+        self.assertEqual(stream.receiver._chunks, [])
+
+    def test_receiver_unordered_overlap(self) -> None:
+        data = b"0123456789abcdefghij"
+        for start, stop, chunks in (
+            # The frame is a duplicate.
+            (4, 6, [(4, 6), (8, 10), (12, 16)]),
+            # The frame extends a chunk.
+            (5, 7, [(4, 7), (8, 10), (12, 16)]),
+            # The frame starts in a chunk and ends in the next one.
+            (5, 9, [(4, 10), (12, 16)]),
+            # The frame covers a chunk.
+            (7, 11, [(4, 6), (7, 11), (12, 16)]),
+            # The frame covers all the chunks.
+            (3, 18, [(3, 18)]),
+            # The frame only has new data before a larger chunk.
+            (11, 14, [(4, 6), (8, 10), (11, 12), (12, 16)]),
+        ):
+            with self.subTest(start=start, stop=stop):
+                stream = QuicStream(stream_id=0)
+                for i, j in ((4, 6), (8, 10), (12, 16), (start, stop)):
+                    stream.receiver.handle_frame(
+                        QuicStreamFrame(offset=i, data=data[i:j])
+                    )
+                self.assertEqual(
+                    stream.receiver._chunks,
+                    [QuicStreamChunk(i, bytearray(data[i:j])) for i, j in chunks],
+                )
+
+    def test_receiver_unordered_swapped(self) -> None:
+        stream = QuicStream(stream_id=0)
+        data = bytes(range(250)) * 400
+
+        # The first 100-byte frame is lost, and the others arrive swapped.
+        for offset in range(100, 99900, 200):
+            for start in (offset + 100, offset):
+                self.assertIsNone(
+                    stream.receiver.handle_frame(
+                        QuicStreamFrame(offset=start, data=data[start : start + 100])
+                    )
+                )
+        self.assertEqual(len(stream.receiver._chunks), 1)
+
+        self.assertEqual(
+            stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=data[:100])),
+            StreamDataReceived(data=data[:99900], end_stream=False, stream_id=0),
+        )
 
     def test_receiver_offset_only(self) -> None:
         stream = QuicStream(stream_id=0)
@@ -97,8 +158,7 @@ class QuicStreamTest(TestCase):
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"")), None
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 0)
         self.assertEqual(stream.receiver.highest_offset, 0)
 
@@ -106,10 +166,7 @@ class QuicStreamTest(TestCase):
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"")), None
         )
-        self.assertEqual(
-            bytes(stream.receiver._buffer), b"\x00\x00\x00\x00\x00\x00\x00\x00"
-        )
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 0)
         self.assertEqual(stream.receiver.highest_offset, 8)
 
@@ -121,8 +178,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             StreamDataReceived(data=b"01234567", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 8)
 
         # add data again at offset 0
@@ -130,16 +186,14 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             None,
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 8)
 
         # add data again at offset 0
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01")), None
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 8)
 
     def test_receiver_already_partially_consumed(self) -> None:
@@ -156,8 +210,7 @@ class QuicStreamTest(TestCase):
             ),
             StreamDataReceived(data=b"89012345", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 16)
 
     def test_receiver_already_partially_consumed_2(self) -> None:
@@ -179,8 +232,7 @@ class QuicStreamTest(TestCase):
             ),
             StreamDataReceived(data=b"89012345abcdefgh", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
         self.assertEqual(stream.receiver._buffer_start, 24)
 
     def test_receiver_fin(self) -> None:
@@ -273,6 +325,19 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"", fin=True)),
             StreamDataReceived(data=b"", end_stream=True, stream_id=0),
         )
+
+    def test_receiver_fin_without_data_out_of_order(self) -> None:
+        stream = QuicStream(stream_id=0)
+
+        # The FIN arrives before the data.
+        self.assertIsNone(
+            stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"", fin=True))
+        )
+        self.assertEqual(
+            stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
+            StreamDataReceived(data=b"01234567", end_stream=True, stream_id=0),
+        )
+        self.assertTrue(stream.receiver.is_finished)
 
     def test_receiver_reset(self) -> None:
         stream = QuicStream(stream_id=0)
@@ -404,13 +469,12 @@ class QuicStreamTest(TestCase):
         self.assertIsNone(
             stream.receiver.handle_frame(QuicStreamFrame(offset=1000, data=b"Z"))
         )
-        self.assertEqual(len(stream.receiver._buffer), 1001)
+        self.assertEqual(len(stream.receiver._chunks), 1)
         self.assertEqual(
             stream.receiver.handle_reset(final_size=1001, error_code=7),
             StreamReset(error_code=7, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
 
         # A RESET_STREAM_AT releases it once the reliable size is delivered.
         stream = QuicStream(stream_id=0)
@@ -420,7 +484,7 @@ class QuicStreamTest(TestCase):
         self.assertIsNone(
             stream.receiver.handle_reset(final_size=1001, error_code=7, reliable_size=4)
         )
-        self.assertEqual(len(stream.receiver._buffer), 1001)
+        self.assertEqual(len(stream.receiver._chunks), 1)
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"abcd")),
             StreamDataReceived(data=b"abcd", end_stream=False, stream_id=0),
@@ -429,8 +493,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.get_pending_reset_event(),
             StreamReset(error_code=7, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
-        self.assertEqual(list(stream.receiver._ranges), [])
+        self.assertEqual(stream.receiver._chunks, [])
 
     def test_receiver_reset_then_data(self) -> None:
         stream = QuicStream(stream_id=0)
@@ -504,7 +567,7 @@ class QuicStreamTest(TestCase):
                     QuicStreamFrame(offset=offset, data=bytes(1200))
                 )
             )
-        self.assertEqual(len(stream.receiver._ranges), 437)
+        self.assertEqual(len(stream.receiver._chunks), 437)
 
     def test_receiver_stop(self) -> None:
         stream = QuicStream()
@@ -553,7 +616,7 @@ class QuicStreamTest(TestCase):
         # 1-byte frames with 1-byte gaps span less than 1 KiB: 64 ranges.
         for offset in range(1, 129, 2):
             stream.receiver.handle_frame(QuicStreamFrame(offset=offset, data=b"x"))
-        self.assertEqual(len(stream.receiver._ranges), 64)
+        self.assertEqual(len(stream.receiver._chunks), 64)
 
         with self.assertRaisesMessage(
             TooManyRangesError, "Too many gaps in received data"
@@ -566,7 +629,7 @@ class QuicStreamTest(TestCase):
         # 1-byte frames 1 KiB apart allow at most 1024 ranges.
         for offset in range(1024, 1025 * 1024, 1024):
             stream.receiver.handle_frame(QuicStreamFrame(offset=offset, data=b"x"))
-        self.assertEqual(len(stream.receiver._ranges), 1024)
+        self.assertEqual(len(stream.receiver._chunks), 1024)
 
         with self.assertRaisesMessage(
             TooManyRangesError, "Too many gaps in received data"
@@ -580,7 +643,7 @@ class QuicStreamTest(TestCase):
         stream.receiver.handle_frame(QuicStreamFrame(offset=65536, data=b"x"))
         for offset in range(1, 255, 2):
             stream.receiver.handle_frame(QuicStreamFrame(offset=offset, data=b"x"))
-        self.assertEqual(len(stream.receiver._ranges), 128)
+        self.assertEqual(len(stream.receiver._chunks), 128)
 
         with self.assertRaisesMessage(
             TooManyRangesError, "Too many gaps in received data"

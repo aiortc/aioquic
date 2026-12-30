@@ -7723,15 +7723,12 @@ class QuicConnectionTest(QuicConnectionTestCase):
             self.assertEqual(
                 cm.exception.reason_phrase, "Too many gaps in received data"
             )
-            self.assertEqual(len(stream.receiver._ranges), 65)
+            self.assertEqual(len(stream.receiver._chunks), 65)
 
     def test_excessive_crypto_buffering(self) -> None:
         with client_and_server() as (client, server):
-            # Client receives data that causes more than 512K of buffering; note that
-            # because the stream buffer is a single buffer and not a set of fragments,
-            # the total buffering size depends not on how much data is received, but
-            # how much buffering is needed.  We send fragments of only 100 bytes
-            # at offsets 10000, 20000, 30000 etc.
+            # The client receives 100 bytes at offsets 10000, 20000, 30000 etc.
+            # The limit applies to the span of the data, not to its size.
             highest_good_offset = 0
             with self.assertRaises(QuicConnectionError) as cm:
                 # We don't start at zero as we want to force buffering, not cause
@@ -9270,7 +9267,7 @@ class QuicConnectionTest(QuicConnectionTestCase):
             self.assertEqual(
                 cm.exception.reason_phrase, "Too many gaps in received data"
             )
-            self.assertEqual(len(client._streams[stream_id].receiver._ranges), 65)
+            self.assertEqual(len(client._streams[stream_id].receiver._chunks), 65)
 
     def test_handle_stream_frame_wrong_initiator(self) -> None:
         with client_and_server() as (client, server):
