@@ -1,6 +1,44 @@
 Changelog
 =========
 
+1.11.0
+------
+
+* Require `cryptography`_ 51 or later. aioquic no longer depends on pyOpenSSL
+  and service-identity.
+
+TLS
+~~~
+
+* Verify the server's certificate with `cryptography`_'s X.509 verifier, which
+  applies the same kind of rules as web browsers. This mostly affects private
+  certification authorities: certificates which do not follow these rules are
+  now rejected, for instance a CA certificate without a key usage extension, or
+  a server certificate which is marked as a CA. Server names which are not
+  valid hostnames, such as those with underscores, are rejected too.
+
+QUIC
+~~~~
+
+* Add :meth:`~aioquic.quic.connection.QuicConnection.get_statistics`, which
+  returns the connection's round-trip times and congestion window.
+* Close the connection when receiving a Stateless Reset, as :rfc:`9000`
+  requires. Clients now learn at once that the server lost the state of the
+  connection, for instance because it restarted, instead of waiting for the
+  idle timeout.
+* Close the connection with ``PROTOCOL_VIOLATION`` when TLS messages arrive in
+  the wrong type of packet, as :rfc:`9001` requires.
+* Recover faster from packet loss after the round-trip time has increased, and
+  stop declaring packets lost too early when the peer delays its
+  acknowledgements.
+* Lower the memory and CPU cost of receiving data out of order.
+
+HTTP/3
+~~~~~~
+
+* Close the connection with ``H3_CLOSED_CRITICAL_STREAM`` when the peer ends one
+  of its QPACK streams, as :rfc:`9204` requires.
+
 1.10.0
 ------
 
